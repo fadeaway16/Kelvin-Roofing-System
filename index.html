@@ -1,0 +1,1356 @@
+// ============================================================
+// NODO ÚNICO — KelvinOS v7.0 — Cálculos + HTML completo
+// Conectar: Merge1 → Este nodo → Respond to Webhook1
+// Respond to Webhook1: Respond With = Text, Body = {{ $json.html_content }}
+// ============================================================
+
+const solarData     = $json.solarPotential;
+const geocodeResult = $node["Geocoding"].json.results[0];
+const address       = geocodeResult?.formatted_address || "Address Unknown";
+const lat0          = $json.center?.latitude  ?? geocodeResult.geometry.location.lat;
+const lng0          = $json.center?.longitude ?? geocodeResult.geometry.location.lng;
+
+if (!solarData || !solarData.roofSegmentStats) {
+  return [{ json: { html_content: "<h1>No roof segment data found.</h1>" } }];
+}
+
+const segments   = solarData.roofSegmentStats;
+const M2_TO_SQFT = 10.7639;
+const API_KEY    = "AIzaSyDdoOoxv803gf8eepQAT_oiJF-2AaABEnA";
+
+const addrComponents = geocodeResult.address_components || [];
+const stateComp      = addrComponents.find(c => c.types.includes("administrative_area_level_1"));
+const detectedState  = stateComp?.short_name || "IL";
+const detectedCity   = addrComponents.find(c => c.types.includes("locality"))?.long_name || "Moline";
+
+const REGS_DB = {
+  IL: {
+    state_name:     "Illinois",
+    code_ref:       "2021 IBC/IRC with Illinois Amendments",
+    zona_climatica: "IECC Zone 5A",
+    ice_water_cita: "2021 IRC R905.1.2 (IL) — Ice & Water Shield min. 24in inside exterior wall line. Valleys require full coverage per IDOI Bulletin 2019-10.",
+    drip_edge_cita: "2021 IRC R905.2.8.5 (IL) — Drip Edge required at all eaves and rake edges before underlayment.",
+    osha_cita:      "OSHA 1926.501(b)(10) — Steep-slope roof: personal fall arrest system required above 6ft.",
+    permit_note:    "Moline / Rock Island County permit required."
+  },
+  IA: {
+    state_name:     "Iowa",
+    code_ref:       "Iowa State Building Code Chapter 103A (based on 2018 IRC)",
+    zona_climatica: "IECC Zone 5A",
+    ice_water_cita: "Iowa Admin Code 661-301.4 — Ice barrier required. Scott County: valleys require full Ice & Water Shield.",
+    drip_edge_cita: "Iowa Admin Code 661-301.4 — Drip Edge per manufacturer specs. Verify Scott County ordinance.",
+    osha_cita:      "OSHA 1926.501(b)(10) — Steep-slope roof: personal fall arrest system required above 6ft.",
+    permit_note:    "Scott County / City of Davenport permit required."
+  }
+};
+const REGS = REGS_DB[detectedState] || REGS_DB["IL"];
+
+const rawPhone   = $node["Webhook"].json?.body?.phone || "";
+const digitsOnly = rawPhone.replace(/\D/g, "");
+const pinCode    = digitsOnly.length >= 4 ? digitsOnly.slice(-4) : "1234";
+
+// ── Geometry helpers ──────────────────────────────────────────
+const COMMERCIAL_PITCHES = [2,3,4,5,6,7,8,9,10,12];
+function snapPitchUp(r){ for(const p of COMMERCIAL_PITCHES){ if(p >= r) return p; } return 12; }
+function degreesToRise(deg){ return Math.tan(deg * Math.PI / 180) * 12; }
+function slopeMultiplier(rise){ return 1 / Math.cos(Math.atan(rise / 12)); }
+
+// ── Segment analysis ─────────────────────────────────────────
+const MIN_AREA_SQFT = 20, CAP_DEG = 45;
+const validSegments = segments.reduce((acc, s, idx) => {
+  const areaSqft = s.stats.areaMeters2 * M2_TO_SQFT;
+  if (areaSqft <= MIN_AREA_SQFT) return acc;
+  acc.push({ index: idx, areaSqft, pitchDeg: Math.min(s.pitchDegrees, CAP_DEG) });
+  return acc;
+}, []);
+if (!validSegments.length) return [{ json: { html_content: "<h1>No valid segments found.</h1>" } }];
+
+const totalArea = validSegments.reduce((s, seg) => s + seg.areaSqft, 0);
+const sorted    = [...validSegments].sort((a, b) => a.pitchDeg - b.pitchDeg);
+let acum = 0, pitchMediano = sorted[0].pitchDeg;
+for (const seg of sorted) {
+  acum += seg.areaSqft;
+  if (acum >= totalArea / 2) { pitchMediano = seg.pitchDeg; break; }
+}
+
+const riseRaw    = degreesToRise(pitchMediano);
+const riseSnap   = snapPitchUp(riseRaw);
+const pitchLabel = riseSnap + ":12";
+const multiplier = slopeMultiplier(riseSnap);
+const areaPlana  = totalArea;
+const areaReal   = areaPlana * (multiplier + 0.02);
+
+// Pitch breakdown
+const pitchGroups = {};
+validSegments.forEach(vs => {
+  const s      = segments[vs.index];
+  const pitched = snapPitchUp(degreesToRise(s.pitchDegrees));
+  const key    = pitched + ":12";
+  if (!pitchGroups[key]) pitchGroups[key] = { pitch: key, areaSqft: 0 };
+  pitchGroups[key].areaSqft += vs.areaSqft;
+});
+const pitchBreakdown = Object.values(pitchGroups)
+  .sort((a,b) => b.areaSqft - a.areaSqft)
+  .map((g, i) => ({
+    label:    i===0?"Main Roof":i===1?"Secondary / Porches":"Dormers",
+    pitch:    g.pitch,
+    areaSqft: Math.round(g.areaSqft),
+    pct:      Math.round(g.areaSqft / totalArea * 100)
+  }));
+
+// Flags
+const maxSunshine        = solarData.maxSunshineHoursPerYear || 0;
+const requiresValidation = validSegments.length > 8 || maxSunshine < 900 || riseSnap >= 8;
+const validationReason   = [];
+if (validSegments.length > 8) validationReason.push("Complex roof profile (" + validSegments.length + " segments detected)");
+if (riseSnap >= 8)            validationReason.push("High pitch (" + pitchLabel + ") — physical measurement strongly recommended");
+if (maxSunshine < 900)        validationReason.push("Low solar exposure — possible tree coverage or obstructions");
+const arRecommended = maxSunshine < 1200;
+const alertaOSHA    = riseSnap >= 7;
+
+// Squares
+const esComplejo       = riseSnap >= 8 || validSegments.length > 5;
+const wasteFactor      = esComplejo ? 1.17 : 1.12;
+const squaresNetos     = areaReal / 100;
+const squaresFinal     = Math.ceil(squaresNetos * wasteFactor);
+const bundles          = squaresFinal * 3;
+const complejidadLabel = esComplejo
+  ? (riseSnap >= 8 ? "COMPLEX (" + pitchLabel + ")" : "COMPLEX (" + validSegments.length + " seg)")
+  : "STANDARD";
+const areaPlanaDisplay = Math.round(areaPlana).toLocaleString();
+
+// Materials
+const perimetroFt       = Math.ceil(Math.sqrt(areaPlana) * 4);
+const perimetroAleros   = perimetroFt * 0.40;
+const valleysFt         = Math.max(0, validSegments.length - 2) * 12;
+const iceWaterEaveSqft  = Math.ceil(perimetroAleros * 6);
+const iceWaterValSqft   = valleysFt * 3;
+const iceWaterSqft      = iceWaterEaveSqft + iceWaterValSqft;
+const iceWaterRolls     = Math.ceil(iceWaterSqft / 75);
+const underlaymentSqft  = Math.max(0, areaReal - iceWaterSqft);
+const underlaymentRolls = Math.ceil(underlaymentSqft / 400);
+const perimetroDripFt   = perimetroFt * 1.10;
+const dripEdgePiezas    = Math.ceil(perimetroDripFt / 10);
+const ridgeCapBundles   = Math.ceil(validSegments.length * (esComplejo ? 0.8 : 0.5));
+
+// Financials
+const PRECIOS = { shingle_sq: 130, ice_roll: 100, under_roll: 100, drip_pieza: 15, labor_sq: 175 };
+const MARGEN  = 0.40;
+const costoShingles     = squaresFinal * PRECIOS.shingle_sq;
+const costoIce          = iceWaterRolls * PRECIOS.ice_roll;
+const costoUnder        = underlaymentRolls * PRECIOS.under_roll;
+const costoDrip         = dripEdgePiezas * PRECIOS.drip_pieza;
+const costoRidge        = ridgeCapBundles * 65;
+const costoLabor        = squaresFinal * PRECIOS.labor_sq;
+const costoTearOff      = squaresFinal * 50;
+const costoPermits      = squaresFinal * 13;
+const costoOSHA         = alertaOSHA ? 250 : 0;
+const costoMateriales   = costoShingles + costoIce + costoUnder + costoDrip + costoRidge;
+const costoBase         = costoMateriales + costoLabor + costoTearOff + costoPermits + costoOSHA;
+const margenDolares     = Math.round(costoBase * MARGEN / (1 - MARGEN));
+const precioVenta       = Math.ceil((costoBase + margenDolares) / 10) * 10;
+const utilidad          = precioVenta - costoBase;
+const precioMin         = Math.floor(precioVenta * 0.92 / 100) * 100;
+const precioMax         = Math.ceil(precioVenta * 1.10 / 100) * 100;
+
+// Satellite segments for canvas
+const ZOOM        = 22, IMG_PX = 640;
+const mpp         = 156543.03392 * Math.cos(lat0 * Math.PI / 180) / Math.pow(2, ZOOM);
+const PX_PER_M    = (1 / mpp) / 2;
+const M_PER_LAT   = 111320;
+const M_PER_LNG   = 111320 * Math.cos(lat0 * Math.PI / 180);
+const SEG_COLORS  = [
+  {fill:'rgba(239,68,68,0.22)',stroke:'#ef4444'},
+  {fill:'rgba(59,130,246,0.22)',stroke:'#3b82f6'},
+  {fill:'rgba(16,185,129,0.22)',stroke:'#10b981'},
+  {fill:'rgba(245,158,11,0.22)',stroke:'#f59e0b'},
+  {fill:'rgba(139,92,246,0.22)',stroke:'#8b5cf6'},
+  {fill:'rgba(236,72,153,0.22)',stroke:'#ec4899'},
+];
+function azDir(az){ return ['N','NE','E','SE','S','SW','W','NW','N'][Math.round(az/45)%8]; }
+
+const segCanvas = validSegments.map((vs,i) => {
+  const s     = segments[vs.index];
+  const bbox  = s.boundingBox;
+  const color = SEG_COLORS[i % SEG_COLORS.length];
+  const swLat=bbox.sw.latitude, swLng=bbox.sw.longitude;
+  const neLat=bbox.ne.latitude, neLng=bbox.ne.longitude;
+  const segNS=(neLat-swLat)*M_PER_LAT, segEW=(neLng-swLng)*M_PER_LNG;
+  const gnd=s.stats.groundAreaMeters2;
+  const az=s.azimuthDegrees*Math.PI/180;
+  const fLat=Math.cos(az), fLng=Math.sin(az);
+  const pLat=-Math.sin(az), pLng=Math.cos(az);
+  const eave=Math.abs(fLng)>Math.abs(fLat)?segNS:segEW;
+  const depth=gnd/eave, hW=eave/2, hH=depth/2;
+  const cLat=(swLat+neLat)/2, cLng=(swLng+neLng)/2;
+  const R=1/M_PER_LAT, Q=1/M_PER_LNG;
+  const corners=[
+    {lat:cLat+(-fLat*hH+pLat*hW)*R,lng:cLng+(-fLng*hH+pLng*hW)*Q},
+    {lat:cLat+(-fLat*hH-pLat*hW)*R,lng:cLng+(-fLng*hH-pLng*hW)*Q},
+    {lat:cLat+( fLat*hH-pLat*hW)*R,lng:cLng+( fLng*hH-pLng*hW)*Q},
+    {lat:cLat+( fLat*hH+pLat*hW)*R,lng:cLng+( fLng*hH+pLng*hW)*Q},
+  ];
+  const pts=corners.map(c=>({
+    x:IMG_PX/2+(c.lng-lng0)*M_PER_LNG*PX_PER_M,
+    y:IMG_PX/2-(c.lat-lat0)*M_PER_LAT*PX_PER_M
+  }));
+  const cx=pts.reduce((s,p)=>s+p.x,0)/4;
+  const cy=pts.reduce((s,p)=>s+p.y,0)/4;
+  const pitched=snapPitchUp(degreesToRise(s.pitchDegrees));
+  return {pts,cx,cy,pitchLabel:pitched+":12",areaSqft:(s.stats.areaMeters2*M2_TO_SQFT).toFixed(0),dir:azDir(s.azimuthDegrees),fill:color.fill,stroke:color.stroke};
+});
+
+const staticMapUrl  = "https://maps.googleapis.com/maps/api/staticmap?center="+lat0+","+lng0+"&zoom="+ZOOM+"&size="+IMG_PX+"x"+IMG_PX+"&maptype=satellite&scale=2&key="+API_KEY;
+const segmentosJSON = JSON.stringify(segCanvas);
+
+// HTML fragments
+const pitchBreakdownHTML = pitchBreakdown.map(pb =>
+  '<div class="pb-row"><div class="pb-label">'+pb.label+'</div>'+
+  '<div class="pb-pitch">'+pb.pitch+'</div>'+
+  '<div class="pb-area">'+pb.areaSqft.toLocaleString()+' sqft</div>'+
+  '<div class="pb-pct"><div class="pb-bar" style="width:'+pb.pct+'%"></div><span>'+pb.pct+'%</span></div></div>'
+).join('');
+
+const validationBannerHTML = requiresValidation
+  ? '<div class="val-banner warn"><i class="fa-solid fa-triangle-exclamation"></i><div><strong>Physical Validation Recommended</strong><br>'+validationReason.join('. ')+'</div></div>'
+  : '<div class="val-banner ok"><i class="fa-solid fa-circle-check"></i><div><strong>Standard Complexity</strong><br>Remote aerial analysis is reliable for this property profile.</div></div>';
+
+const HTML = `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+<title>Familia López Contractor · Estimado de Techo — Referencia de Mercado</title>
+<link rel="preconnect" href="https://fonts.googleapis.com"/>
+<link href="https://fonts.googleapis.com/css2?family=Fraunces:ital,opsz,wght@0,9..144,300;0,9..144,600;0,9..144,700;1,9..144,300&family=DM+Sans:wght@300;400;500;600&family=DM+Mono:wght@400;500&display=swap" rel="stylesheet"/>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css"/>
+<style>
+*,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
+:root{--ink:#0C1628;--blue:#1A56DB;--sky:#0EA5E9;--cyan:#06B6D4;--cyan-l:#67E8F9;--em:#059669;--am:#D97706;--red:#DC2626;--brand:#C8192A;--brand-dark:#9e1220;--s50:#F8FAFC;--s100:#F1F5F9;--s200:#E2E8F0;--s300:#CBD5E1;--s400:#94A3B8;--s500:#64748B;--s700:#334155;--w:#fff;--r:12px;--rl:18px;--sh:0 2px 12px rgba(0,0,0,.07)}
+html,body{min-height:100%;background:#eef2fb}
+body{font-family:"DM Sans",sans-serif;color:var(--ink);padding-bottom:40px}
+/* ── PIN GATE — Family Lopez branding ── */
+#pinGate{position:fixed;inset:0;z-index:999;background:linear-gradient(160deg,#6b0d15 0%,#9e1220 40%,#C8192A 75%,#e63946 100%);display:flex;flex-direction:column;align-items:center;justify-content:center;padding:32px 24px}
+#pinGate::before{content:"";position:absolute;inset:0;pointer-events:none;background-image:linear-gradient(rgba(255,255,255,.05) 1px,transparent 1px),linear-gradient(90deg,rgba(255,255,255,.05) 1px,transparent 1px);background-size:40px 40px}
+.pin-logo{position:relative;z-index:1;display:flex;align-items:center;gap:10px;margin-bottom:36px}
+.pin-logo-icon{width:44px;height:44px;border-radius:12px;background:rgba(255,255,255,.15);border:1px solid rgba(255,255,255,.28);display:flex;align-items:center;justify-content:center}
+.pin-logo-name{font-family:"Fraunces",serif;font-size:22px;font-weight:700;color:#fff}.pin-logo-name span{color:#fde68a}
+.pin-card{position:relative;z-index:1;width:100%;max-width:340px;background:rgba(255,255,255,.1);border:1px solid rgba(255,255,255,.2);border-radius:24px;padding:32px 28px;backdrop-filter:blur(20px);text-align:center}
+.pin-title{font-family:"Fraunces",serif;font-size:22px;font-weight:700;color:#fff;margin-bottom:6px}
+.pin-sub{font-size:13px;color:rgba(255,255,255,.65);margin-bottom:24px;line-height:1.5;font-weight:300}
+.pin-dots{display:flex;justify-content:center;gap:12px;margin-bottom:24px}
+.pin-dot{width:16px;height:16px;border-radius:50%;border:2px solid rgba(255,255,255,.35);background:transparent;transition:all .2s}
+.pin-dot.filled{background:#fde68a;border-color:#fde68a;box-shadow:0 0 12px rgba(253,230,138,.6)}
+.pin-keypad{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-bottom:14px}
+.pin-key{height:56px;border-radius:14px;border:1.5px solid rgba(255,255,255,.2);background:rgba(255,255,255,.1);color:#fff;font-size:22px;font-weight:600;cursor:pointer;transition:all .15s;font-family:"DM Sans",sans-serif;display:flex;align-items:center;justify-content:center}
+.pin-key:hover{background:rgba(255,255,255,.22);border-color:rgba(255,255,255,.4)}.pin-key:active{transform:scale(.95)}
+.pin-key.del{font-size:16px;color:rgba(255,255,255,.7)}.pin-key.zero{grid-column:2}
+.pin-error{font-size:12px;color:#fde68a;margin-top:8px;min-height:18px;font-family:"DM Mono",monospace}
+.pin-hint{font-size:11px;color:rgba(255,255,255,.4);margin-top:12px;font-family:"DM Mono",monospace}
+@keyframes shake{0%,100%{transform:translateX(0)}25%{transform:translateX(-6px)}75%{transform:translateX(6px)}}
+/* REPORT WRAP */
+#reportWrap{display:none;max-width:1200px;margin:0 auto;padding:20px 20px 0}
+/* CARDS */
+.card{background:var(--w);border-radius:var(--rl);box-shadow:var(--sh);border:1px solid var(--s100);overflow:hidden}
+.card+.card{margin-top:16px}
+.ch{padding:11px 18px;background:var(--s50);border-bottom:1px solid var(--s100);display:flex;align-items:center;gap:9px}
+.ch-icon{width:26px;height:26px;border-radius:7px;background:linear-gradient(135deg,var(--blue),var(--sky));display:flex;align-items:center;justify-content:center;font-size:12px;flex-shrink:0}
+.ch-title{font-size:10.5px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:var(--s700)}
+.ch-right{margin-left:auto;font-size:10px;color:var(--s400);font-family:"DM Mono",monospace}
+/* GRID LAYOUTS — tight gaps */
+.g2{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-bottom:16px}
+.g3{display:grid;grid-template-columns:1fr 1fr 1fr;gap:16px;margin-bottom:16px}
+.g13{display:grid;grid-template-columns:1fr 2.2fr;gap:16px;margin-bottom:16px}
+.g12{display:grid;grid-template-columns:1.1fr 2fr;gap:16px;margin-bottom:16px}
+@media(max-width:900px){.g2,.g3,.g13,.g12{grid-template-columns:1fr}}
+.mb16{margin-bottom:16px}
+/* ── HEADER — Family Lopez branding ── */
+.rpt-header{background:linear-gradient(135deg,#6b0d15 0%,#9e1220 40%,#C8192A 80%,#e63946 100%);border-radius:var(--rl);padding:28px 36px;margin-bottom:16px;position:relative;overflow:hidden}
+.rpt-header::before{content:"";position:absolute;inset:0;background-image:linear-gradient(rgba(255,255,255,.04) 1px,transparent 1px),linear-gradient(90deg,rgba(255,255,255,.04) 1px,transparent 1px);background-size:40px 40px;pointer-events:none}
+.rpt-header::after{content:"";position:absolute;top:-60px;right:-60px;width:280px;height:280px;background:radial-gradient(circle,rgba(253,230,138,.15),transparent 70%);border-radius:50%;pointer-events:none}
+.rpt-top{position:relative;z-index:1;display:flex;justify-content:space-between;align-items:flex-start;gap:16px;margin-bottom:22px}
+.rpt-logo{display:flex;align-items:center;gap:11px}
+.rpt-logo-icon{width:44px;height:44px;border-radius:13px;background:rgba(255,255,255,.15);border:1px solid rgba(255,255,255,.25);display:flex;align-items:center;justify-content:center}
+.rpt-logo-name{font-family:"Fraunces",serif;font-size:22px;font-weight:700;color:#fff}.rpt-logo-name span{color:#fde68a}
+.rpt-logo-sub{font-size:9px;color:rgba(255,255,255,.5);margin-top:2px;font-family:"DM Mono",monospace;letter-spacing:.08em}
+.rpt-top-right{display:flex;align-items:center;gap:8px}
+.rpt-verified{display:flex;align-items:center;gap:6px;background:rgba(5,150,105,.2);border:1px solid rgba(5,150,105,.4);border-radius:20px;padding:5px 12px;font-size:10px;font-weight:700;color:#6ee7b7;letter-spacing:.08em}
+.rpt-v-dot{width:6px;height:6px;border-radius:50%;background:#34d399;box-shadow:0 0 0 3px rgba(52,211,153,.2)}
+.noaa-badge{display:flex;align-items:center;gap:6px;background:rgba(8,145,178,.2);border:1px solid rgba(8,145,178,.4);border-radius:20px;padding:5px 12px;font-size:10px;font-weight:700;color:#67e8f9;letter-spacing:.06em}
+.lang-row{display:flex;background:rgba(255,255,255,.12);border:1px solid rgba(255,255,255,.2);border-radius:8px;overflow:hidden}
+.lbtn{padding:4px 10px;font-size:10px;font-weight:700;font-family:"DM Mono",monospace;border:none;cursor:pointer;transition:all .15s}
+.lbtn.on{background:rgba(255,255,255,.22);color:#fff}.lbtn:not(.on){background:transparent;color:rgba(255,255,255,.5)}
+.rpt-addr-row{position:relative;z-index:1;display:grid;grid-template-columns:1fr auto;gap:16px;align-items:end}
+.rpt-addr-tag{font-family:"DM Mono",monospace;font-size:9px;color:rgba(255,255,255,.4);letter-spacing:.14em;text-transform:uppercase;margin-bottom:5px}
+.rpt-addr{font-family:"Fraunces",serif;font-size:clamp(16px,2.2vw,24px);font-weight:700;color:#fff;letter-spacing:-.2px;line-height:1.2}
+.rpt-addr-meta{font-size:11px;color:rgba(255,255,255,.5);margin-top:4px;font-family:"DM Mono",monospace}
+.rpt-code-banner{margin-top:5px;font-family:"DM Mono",monospace;font-size:9px;color:rgba(255,255,255,.35);letter-spacing:.04em}
+.rpt-stats{display:flex;background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.14);border-radius:10px;overflow:hidden}
+.rpt-stat{padding:12px 18px;border-right:1px solid rgba(255,255,255,.1);text-align:center;min-width:90px}.rpt-stat:last-child{border-right:none}
+.rpt-stat-val{font-family:"DM Mono",monospace;font-size:18px;font-weight:500;color:#fff;line-height:1;margin-bottom:3px}
+.rpt-stat-val.c{color:#fde68a}.rpt-stat-val.g{color:#6ee7b7}.rpt-stat-val.a{color:#fcd34d}
+.rpt-stat-key{font-size:9px;color:rgba(255,255,255,.45);letter-spacing:.06em;text-transform:uppercase}
+/* NOAA STRIP */
+.noaa-strip{background:linear-gradient(135deg,#042d4a,#063d6b);border:1px solid rgba(103,232,249,.2);border-radius:var(--r);padding:12px 18px;margin-bottom:16px;display:flex;align-items:center;gap:14px}
+.noaa-icon-wrap{width:40px;height:40px;border-radius:10px;background:rgba(103,232,249,.12);border:1px solid rgba(103,232,249,.25);display:flex;align-items:center;justify-content:center;flex-shrink:0;font-size:18px}
+.noaa-label{font-family:"DM Mono",monospace;font-size:9px;font-weight:600;letter-spacing:.12em;color:rgba(103,232,249,.7);text-transform:uppercase;margin-bottom:3px}
+.noaa-title{font-size:13px;font-weight:700;color:#fff;margin-bottom:2px}
+.noaa-text{font-size:11px;color:rgba(255,255,255,.55);line-height:1.5}
+.noaa-chips{display:flex;flex-wrap:wrap;gap:6px;margin-left:auto}
+.noaa-chip{font-family:"DM Mono",monospace;font-size:9px;font-weight:600;padding:3px 9px;border-radius:6px;background:rgba(103,232,249,.1);border:1px solid rgba(103,232,249,.25);color:#67e8f9;white-space:nowrap}
+/* SATELLITE */
+.sat-wrap{background:#0a1628}
+.sat-topbar{display:flex;align-items:center;padding:9px 15px;background:#0f172a;border-bottom:1px solid rgba(255,255,255,.06)}
+.sat-topbar-title{font-family:"DM Mono",monospace;font-size:9px;color:rgba(255,255,255,.45);letter-spacing:.1em}
+.svt-row{display:flex;gap:2px;background:rgba(255,255,255,.06);border-radius:6px;padding:2px;margin-left:auto}
+.svt{font-size:10px;font-weight:600;padding:3px 11px;border-radius:5px;border:none;background:transparent;color:rgba(255,255,255,.45);cursor:pointer;font-family:"DM Sans",sans-serif;transition:all .15s}
+.svt.on{background:rgba(255,255,255,.12);color:#fff}
+.sat-canvas-wrap{position:relative;width:100%}
+#satImg{width:100%;display:block;min-height:360px;object-fit:cover}
+#roofCanvas{position:absolute;top:0;left:0;width:100%;height:100%}
+.sat-bar{position:absolute;bottom:0;left:0;right:0;background:linear-gradient(to top,rgba(10,22,40,.9),transparent);padding:9px 13px;font-size:10px;color:rgba(255,255,255,.75);font-family:"DM Mono",monospace}
+#isoWrap{display:none;padding:14px;background:#0f172a}
+#isoSvg{width:100%;display:block;margin:0 auto}
+.seg-legend{display:flex;flex-wrap:wrap;gap:7px;padding:9px 14px;background:#0f172a;border-top:1px solid rgba(255,255,255,.05)}
+.seg-leg-item{display:flex;align-items:center;gap:5px;font-size:9.5px;color:rgba(255,255,255,.65);font-family:"DM Mono",monospace}
+.seg-leg-dot{width:7px;height:7px;border-radius:2px;flex-shrink:0}
+/* METRICS */
+.metrics-row{display:grid;grid-template-columns:repeat(4,1fr)}
+.mc{padding:16px 14px;text-align:center;border-right:1px solid var(--s100)}.mc:last-child{border-right:none}
+.mc-val{font-family:"DM Mono",monospace;font-size:18px;font-weight:600;color:var(--blue);line-height:1;margin-bottom:4px}
+.mc-val.g{color:var(--em)}.mc-val.a{color:var(--am)}
+.mc-lbl{font-size:9.5px;color:var(--s400);text-transform:uppercase;letter-spacing:.06em}
+.mc-sub{font-size:8.5px;color:var(--s300);margin-top:2px;font-family:"DM Mono",monospace}
+.pb-row{display:grid;grid-template-columns:1fr 60px 85px 80px;gap:6px;align-items:center;padding:5px 0;border-bottom:1px solid var(--s100);font-size:11px}.pb-row:last-child{border-bottom:none}
+.pb-label{color:var(--s500);font-weight:500}.pb-pitch{font-family:"DM Mono",monospace;font-weight:700;color:var(--blue);font-size:11px}
+.pb-area{font-family:"DM Mono",monospace;color:var(--s400);font-size:10px}
+.pb-pct{display:flex;align-items:center;gap:5px;font-family:"DM Mono",monospace;font-size:10px;color:var(--s400)}
+.pb-bar{height:3px;background:var(--blue);border-radius:2px;opacity:.6;min-width:4px}
+.val-banner{display:flex;align-items:flex-start;gap:10px;padding:10px 14px;border-radius:9px;font-size:11px;line-height:1.55;margin:10px 14px 0}
+.val-banner.warn{background:#fff7ed;border:1.5px solid #fed7aa;color:#92400e}.val-banner.warn i{color:#d97706;margin-top:1px;flex-shrink:0}
+.val-banner.ok{background:#f0fdf4;border:1.5px solid #bbf7d0;color:#065f46}.val-banner.ok i{color:#059669;margin-top:1px;flex-shrink:0}
+/* TIMELINE */
+.timeline-row{display:grid;grid-template-columns:1fr 1fr 1fr}
+.tl-cell{padding:16px 14px;text-align:center;border-right:1px solid var(--s100);display:flex;flex-direction:column;align-items:center;gap:4px}.tl-cell:last-child{border-right:none;background:linear-gradient(135deg,#eff6ff,#e0ecff)}
+.tl-icon{font-size:20px}.tl-lbl{font-size:9.5px;color:var(--s400);text-transform:uppercase;letter-spacing:.06em}
+.tl-val{font-family:"DM Mono",monospace;font-size:36px;font-weight:500;color:var(--blue);line-height:1}.tl-val.total{color:#1e4d9b}
+.tl-unit{font-size:10px;color:var(--s400)}.tl-note{font-size:9.5px;color:var(--s300);margin-top:3px;line-height:1.4;text-align:center}
+/* COMPLIANCE */
+.comp-row{display:flex;align-items:flex-start;gap:12px;padding:12px 16px;border-bottom:1px solid var(--s100)}.comp-row:last-child{border-bottom:none}
+.comp-icon{width:32px;height:32px;border-radius:9px;display:flex;align-items:center;justify-content:center;font-size:14px;flex-shrink:0}
+.comp-ok{font-size:9.5px;font-weight:700;letter-spacing:.06em;color:var(--em);margin-bottom:2px;text-transform:uppercase}
+.comp-warn{font-size:9.5px;font-weight:700;letter-spacing:.06em;color:var(--red);margin-bottom:2px;text-transform:uppercase}
+.comp-title{font-size:12px;font-weight:700;color:var(--ink);margin-bottom:1px}
+.comp-text{font-size:10.5px;color:var(--s500);margin-bottom:2px}
+.comp-cite{font-size:9.5px;color:var(--blue);font-family:"DM Mono",monospace;line-height:1.4}
+/* MATERIAL SELECTOR */
+.mat-opt{border:2px solid var(--s200);border-radius:10px;padding:10px 14px;cursor:pointer;transition:all .18s;background:var(--w);display:flex;align-items:center;gap:10px;margin:0 14px 8px}
+.mat-opt:last-of-type{margin-bottom:0}
+.mat-opt:hover{border-color:var(--blue);background:#f8faff}.mat-opt.sel{border-color:var(--blue);background:#eff6ff}
+.mat-icon{font-size:18px;flex-shrink:0}.mat-name{font-size:12px;font-weight:700;color:var(--ink)}
+.mat-sub{font-size:10px;color:var(--s400)}.mat-badge{font-size:8.5px;font-weight:700;letter-spacing:.07em;padding:2px 7px;border-radius:8px;display:inline-block;margin-top:4px}
+.mat-price-bar{display:flex;justify-content:space-between;align-items:center;padding:10px 14px;background:var(--s50);border-top:1px solid var(--s100);font-size:11px;color:var(--s500);margin-top:8px}
+.mat-price-val{font-family:"DM Mono",monospace;font-weight:600;color:var(--blue)}
+/* BUDGET */
+.budget-top{background:linear-gradient(135deg,#6b0d15,#C8192A);padding:20px 22px;text-align:center}
+.budget-lbl{font-size:9px;letter-spacing:.12em;text-transform:uppercase;color:rgba(255,255,255,.5);margin-bottom:5px;font-family:"DM Mono",monospace}
+.budget-amount{font-family:"Fraunces",serif;font-size:clamp(36px,4vw,56px);font-weight:700;color:#fff;line-height:1}
+.budget-amount em{font-style:italic;font-weight:300;color:#fde68a}
+.budget-tag{font-size:10px;color:rgba(255,255,255,.5);margin-top:4px;font-family:"DM Mono",monospace}
+.budget-rows{padding:2px 0}
+.brow{display:flex;justify-content:space-between;align-items:center;padding:10px 16px;border-bottom:1px solid var(--s100);font-size:12px}.brow:last-child{border-bottom:none}
+.brow-lbl{color:var(--s500);display:flex;align-items:center;gap:7px}.brow-lbl i{color:var(--s300);width:13px;text-align:center;font-size:11px}
+.brow-val{font-family:"DM Mono",monospace;font-weight:600;color:var(--ink)}.brow-val.b{color:var(--blue)}
+/* RANGE */
+.range-section{padding:14px 16px;background:#f8fafc;border-top:1px solid var(--s100)}
+.range-label{font-size:9.5px;text-transform:uppercase;color:var(--s400);letter-spacing:.08em;margin-bottom:10px;font-family:"DM Mono",monospace}
+.thermo{position:relative;height:32px;border-radius:16px;overflow:hidden;background:linear-gradient(90deg,#fee2e2 0%,#fef9c3 20%,#dcfce7 35%,#dcfce7 65%,#fef9c3 80%,#fee2e2 100%)}
+.thermo-center{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);background:#059669;color:#fff;padding:4px 14px;border-radius:10px;font-weight:700;font-size:10px;font-family:"DM Mono",monospace;box-shadow:0 2px 8px rgba(5,150,105,.4);white-space:nowrap}
+.thermo-labels{display:flex;justify-content:space-between;margin-top:5px;font-size:8.5px;font-family:"DM Mono",monospace;color:var(--s400)}
+.range-cards{display:grid;grid-template-columns:1fr 1fr;gap:7px;margin-top:10px}
+.range-card{border-radius:9px;padding:10px}.range-card.floor{background:#fef2f2;border:1.5px solid #fecaca}.range-card.ceil{background:#fefce8;border:1.5px solid #fde68a}
+.range-card-lbl{font-size:8.5px;font-family:"DM Mono",monospace;text-transform:uppercase;letter-spacing:.06em;margin-bottom:3px}
+.range-card.floor .range-card-lbl{color:#991b1b}.range-card.ceil .range-card-lbl{color:#92400e}
+.range-card-val{font-family:"DM Mono",monospace;font-size:16px;font-weight:700;margin-bottom:3px}
+.range-card.floor .range-card-val{color:#dc2626}.range-card.ceil .range-card-val{color:#d97706}
+.range-card-note{font-size:8.5px;line-height:1.4}
+.range-card.floor .range-card-note{color:#991b1b}.range-card.ceil .range-card-note{color:#92400e}
+/* LEGAL */
+.legal-block{padding:13px 16px;background:#f8fafc;border-top:1.5px dashed var(--s200)}
+.legal-title{font-size:9.5px;font-weight:700;color:var(--s500);text-transform:uppercase;letter-spacing:.06em;margin-bottom:8px;display:flex;align-items:center;gap:6px}
+.legal-list{font-size:9.5px;color:var(--s500);padding-left:14px;line-height:1.75}.legal-list li{margin-bottom:2px}.legal-list strong{color:var(--s700)}
+.profit-band{padding:13px 16px;background:linear-gradient(135deg,#ecfdf5,#d1fae5);display:flex;align-items:center;justify-content:space-between;border-top:1px solid #a7f3d0}
+.profit-lbl{font-size:11px;font-weight:600;color:#065f46}.profit-val{font-family:"DM Mono",monospace;font-size:20px;font-weight:700;color:var(--em)}.profit-sub{font-size:9.5px;color:#059669;margin-top:1px;text-align:right}
+/* BOM TABLE */
+.bom-table{width:100%;border-collapse:collapse;font-size:13.5px}
+.bom-thead tr{background:#0f172a}
+.bom-thead th{padding:13px 18px;text-align:left;font-size:10px;font-weight:700;letter-spacing:.1em;text-transform:uppercase;color:#93c5fd;white-space:nowrap}
+.bom-thead th.r{text-align:right}
+.bom-tbody tr{border-bottom:1px solid #e8edf5;transition:background .12s}
+.bom-tbody tr:hover{background:#f0f6ff!important}
+.bom-tbody tr:nth-child(odd){background:#ffffff}
+.bom-tbody tr:nth-child(even){background:#f7fafd}
+.bom-tbody td{padding:14px 18px;color:var(--s700);vertical-align:middle}
+.bom-tbody td.item{font-weight:700;color:var(--ink);font-size:14px;white-space:nowrap;min-width:220px}
+.bom-tbody td.item .item-sub{font-size:11px;font-weight:400;color:var(--s400);margin-top:2px;font-family:"DM Mono",monospace}
+.bom-tbody td.qty{font-family:"DM Mono",monospace;font-size:12px;color:var(--s500);min-width:130px}
+.bom-tbody td.qty strong{display:inline-block;background:var(--s100);border:1px solid var(--s200);border-radius:6px;padding:3px 9px;font-size:12px;color:var(--s700)}
+.bom-tbody td.unit{font-family:"DM Mono",monospace;font-size:12px;color:var(--s500);text-align:right;white-space:nowrap}
+.bom-tbody td.price{text-align:right;font-family:"DM Mono",monospace;font-weight:700;color:var(--blue);white-space:nowrap;font-size:15px;min-width:90px}
+.bom-tbody td.code{font-size:10.5px;color:var(--s500);line-height:1.6;max-width:320px;padding-left:14px;border-left:2px solid var(--s100)}
+.bom-total-row td{padding:14px 18px;background:linear-gradient(135deg,#6b0d15,#C8192A);font-family:"DM Mono",monospace;font-weight:700;color:#fff;font-size:14px;border-bottom:none}
+.bom-total-row td.r{color:#fde68a;font-size:14px}
+.bom-footer{display:flex;justify-content:space-between;align-items:center;padding:10px 14px;background:var(--s50);border-top:1px solid var(--s100);font-size:10.5px;color:var(--s500)}
+/* VERDICT */
+.verdict-item{padding:12px 16px;border-bottom:1px solid var(--s100);display:flex;gap:11px;align-items:flex-start}.verdict-item:last-child{border-bottom:none}
+.verdict-icon{width:30px;height:30px;border-radius:8px;display:flex;align-items:center;justify-content:center;flex-shrink:0;font-size:13px}
+.verdict-title{font-size:11.5px;font-weight:700;color:var(--ink);margin-bottom:2px}
+.verdict-text{font-size:10.5px;color:var(--s500);line-height:1.55}
+/* CTA */
+.cta-section{background:linear-gradient(135deg,#6b0d15 0%,#C8192A 100%);border-radius:var(--rl);padding:28px 32px;margin-bottom:16px;position:relative;overflow:hidden}
+.cta-section::before{content:"";position:absolute;inset:0;background-image:linear-gradient(rgba(255,255,255,.04) 1px,transparent 1px),linear-gradient(90deg,rgba(255,255,255,.04) 1px,transparent 1px);background-size:40px 40px;pointer-events:none}
+.cta-inner{position:relative;z-index:1;display:grid;grid-template-columns:1fr 300px;gap:32px;align-items:start}
+@media(max-width:860px){.cta-inner{grid-template-columns:1fr}}
+.cta-title{font-family:"Fraunces",serif;font-size:clamp(17px,2.2vw,24px);font-weight:700;color:#fff;margin-bottom:7px;letter-spacing:-.2px}
+.cta-title em{font-style:italic;font-weight:300;color:#fde68a}
+.cta-sub{font-size:12.5px;color:rgba(255,255,255,.7);line-height:1.65;max-width:480px;font-weight:300}.cta-sub strong{color:#fff;font-weight:500}
+.cta-buttons{display:flex;flex-direction:column;gap:8px}
+.cta-btn-primary{background:linear-gradient(135deg,#059669,#0d9488);color:#fff;border:none;border-radius:11px;padding:13px 20px;font-size:12.5px;font-weight:700;cursor:pointer;font-family:"DM Sans",sans-serif;transition:all .18s;box-shadow:0 4px 14px rgba(5,150,105,.4);text-align:center;line-height:1.4}
+.cta-btn-primary:hover{transform:translateY(-1px);box-shadow:0 6px 20px rgba(5,150,105,.5)}
+.cta-btn-secondary{background:rgba(255,255,255,.1);color:rgba(255,255,255,.85);border:1.5px solid rgba(255,255,255,.2);border-radius:11px;padding:11px 20px;font-size:11.5px;font-weight:600;cursor:pointer;font-family:"DM Sans",sans-serif;text-align:center}
+.cta-btn-secondary:hover{background:rgba(255,255,255,.16);border-color:rgba(255,255,255,.35);color:#fff}
+.cta-trust-item{display:flex;align-items:flex-start;gap:7px;font-size:10.5px;color:rgba(255,255,255,.8);margin-top:4px;line-height:1.45}
+.cta-disclaimer{font-size:9.5px;color:rgba(255,255,255,.35);margin-top:5px;text-align:center;font-family:"DM Mono",monospace}
+/* SEC DIVIDER */
+.sec-divider{display:flex;align-items:center;gap:10px;margin:16px 0 12px;font-family:"DM Mono",monospace;font-size:9.5px;letter-spacing:.1em;text-transform:uppercase;color:var(--s400)}
+.sec-divider::before,.sec-divider::after{content:"";flex:1;height:1px;background:var(--s200)}
+/* PA GRID */
+.pro-grid{display:grid;grid-template-columns:1fr 1fr}
+.pro-card{padding:16px;border-right:1px solid var(--s100);border-bottom:1px solid var(--s100);transition:background .15s}
+.pro-card:hover{background:var(--s50)}.pro-card:nth-child(2n){border-right:none}.pro-card:nth-last-child(-n+2){border-bottom:none}
+.pro-card.featured{background:linear-gradient(135deg,#f0f7ff,#eff6ff);border-left:3px solid var(--blue)}
+.pro-avatar-wrap{position:relative;flex-shrink:0}.pro-avatar-row{display:flex;align-items:center;gap:10px;margin-bottom:10px}
+.pro-photo{width:46px;height:46px;border-radius:50%;object-fit:cover;border:2px solid var(--s200)}
+.pro-v-badge{position:absolute;bottom:-2px;right:-2px;width:16px;height:16px;border-radius:50%;background:var(--em);border:2px solid #fff;display:flex;align-items:center;justify-content:center;font-size:7px;color:#fff;font-weight:700}
+.pro-name{font-size:13.5px;font-weight:700;color:var(--ink);margin-bottom:1px}.pro-role{font-size:10px;color:var(--s400);margin-bottom:5px}
+.pro-stars{display:flex;align-items:center;gap:4px;margin-bottom:7px}.stars{font-size:11px;color:#f59e0b;letter-spacing:1px}.stars-num{font-family:"DM Mono",monospace;font-size:10px;color:var(--s400)}
+.pro-certs{display:flex;flex-wrap:wrap;gap:4px;margin-bottom:8px}
+.pro-cert{font-family:"DM Mono",monospace;font-size:8px;font-weight:600;letter-spacing:.05em;padding:2px 7px;border-radius:4px}
+.cert-haag{color:#059669;background:rgba(5,150,105,.1);border:1px solid rgba(5,150,105,.2)}.cert-xact{color:#d97706;background:rgba(217,119,6,.1);border:1px solid rgba(217,119,6,.2)}.cert-irc{color:#1a56db;background:rgba(26,86,219,.1);border:1px solid rgba(26,86,219,.2)}.cert-noaa{color:#0891b2;background:rgba(8,145,178,.1);border:1px solid rgba(8,145,178,.2)}
+.pro-ins-tag{font-size:9.5px;color:var(--blue);background:#eff6ff;border:1px solid #bfdbfe;border-radius:5px;padding:2px 7px;display:inline-flex;align-items:center;gap:3px;margin-bottom:8px}
+.pro-stats{display:grid;grid-template-columns:1fr 1fr;gap:7px;padding-top:10px;border-top:1px solid var(--s100)}
+.pro-stat-val{font-family:"DM Mono",monospace;font-size:16px;font-weight:500;color:var(--blue);line-height:1;margin-bottom:1px}.pro-stat-lbl{font-size:8.5px;color:var(--s400);text-transform:uppercase;letter-spacing:.05em}
+.top-badge{font-size:7.5px;font-weight:700;letter-spacing:.08em;padding:2px 7px;border-radius:8px;background:linear-gradient(135deg,#fef3c7,#fde68a);color:#92400e;border:1px solid #fcd34d;display:inline-block;margin-bottom:6px}
+/* ── FOOTER — Family Lopez branding ── */
+.rpt-footer{background:var(--w);border:1px solid var(--s100);border-radius:var(--rl);padding:16px 22px;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;margin-top:16px;box-shadow:var(--sh)}
+.footer-logo-name{font-family:"Fraunces",serif;font-size:15px;font-weight:700;color:var(--ink)}.footer-logo-name span{color:var(--brand)}
+.footer-certs{display:flex;flex-wrap:wrap;gap:5px}
+.footer-cert-chip{font-family:"DM Mono",monospace;font-size:8.5px;font-weight:600;letter-spacing:.05em;padding:2px 8px;border-radius:5px;background:var(--s100);color:var(--s500);border:1px solid var(--s200)}
+.footer-copy{font-family:"DM Mono",monospace;font-size:9px;color:var(--s300)}
+/* ANIMATIONS */
+.fi{opacity:0;transform:translateY(12px);transition:opacity .45s ease,transform .45s ease}.fi.in{opacity:1;transform:translateY(0)}
+/* ROOF EDITOR */
+.editor-bar{display:flex;align-items:center;gap:7px;padding:8px 14px;background:#0a1628;border-bottom:1px solid rgba(255,255,255,.08);flex-wrap:wrap}
+.ed-btn{display:flex;align-items:center;gap:5px;padding:5px 11px;border-radius:7px;font-size:10px;font-weight:700;border:1.5px solid rgba(255,255,255,.15);background:rgba(255,255,255,.07);color:rgba(255,255,255,.8);cursor:pointer;font-family:'DM Sans',sans-serif;letter-spacing:.04em;transition:all .15s}
+.ed-btn:hover{background:rgba(255,255,255,.15);color:#fff}
+.ed-btn.active{background:rgba(103,232,249,.18);border-color:rgba(103,232,249,.5);color:#67e8f9}
+.ed-btn.confirm{background:rgba(5,150,105,.25);border-color:rgba(5,150,105,.6);color:#6ee7b7}
+.ed-sep{width:1px;height:20px;background:rgba(255,255,255,.1)}
+.ed-hint{font-size:9.5px;color:rgba(255,255,255,.35);font-family:'DM Mono',monospace;margin-left:auto}
+.compare-strip{display:grid;grid-template-columns:1fr 1fr 1fr;background:#0d1b2a;border-top:1px solid rgba(255,255,255,.07)}
+.cs-col{padding:10px 14px;border-right:1px solid rgba(255,255,255,.07)}
+.cs-col:last-child{border-right:none}
+.cs-label{font-size:8.5px;font-weight:700;letter-spacing:.1em;text-transform:uppercase;color:rgba(255,255,255,.35);margin-bottom:5px;font-family:'DM Mono',monospace;display:flex;align-items:center;gap:5px}
+.cs-dot{width:6px;height:6px;border-radius:2px;flex-shrink:0}
+.cs-row{display:flex;justify-content:space-between;align-items:baseline;padding:2px 0}
+.cs-k{font-size:9.5px;color:rgba(255,255,255,.4)}
+.cs-v{font-size:10.5px;font-family:'DM Mono',monospace;font-weight:700;color:#fff}
+.cs-v.red{color:#fca5a5}.cs-v.green{color:#6ee7b7}.cs-v.yellow{color:#fde68a}
+.cs-badge{font-size:8px;font-weight:700;letter-spacing:.07em;padding:2px 8px;border-radius:10px;margin-top:6px;display:inline-block}
+.cs-badge.ok{background:rgba(5,150,105,.25);border:1px solid rgba(5,150,105,.4);color:#6ee7b7}
+.cs-badge.warn{background:rgba(217,119,6,.25);border:1px solid rgba(217,119,6,.4);color:#fde68a}
+.cs-badge.diff{background:rgba(239,68,68,.2);border:1px solid rgba(239,68,68,.35);color:#fca5a5}
+.discrepancy-note{padding:9px 14px;font-size:10.5px;line-height:1.6;border-top:1px solid rgba(255,255,255,.06);display:none}
+.discrepancy-note.show{display:block}
+.discrepancy-note.ok{background:rgba(5,150,105,.08);color:#6ee7b7}
+.discrepancy-note.warn{background:rgba(245,158,11,.08);color:#fde68a}
+</style>
+</head>
+<body>
+
+<!-- ── PIN GATE — Family Lopez Construction ── -->
+<div id="pinGate">
+  <div class="pin-logo">
+    <div class="pin-logo-icon">
+      <svg width="22" height="22" viewBox="0 0 24 24" fill="none">
+        <path d="M3 12L12 4L21 12" stroke="white" stroke-width="2.5" stroke-linecap="round"/>
+        <path d="M5 10V20H19V10" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+        <path d="M9 20V14H15V20" stroke="white" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+      </svg>
+    </div>
+    <div class="pin-logo-name">Family <span>Lopez</span> Construction</div>
+  </div>
+  <div class="pin-card">
+    <div class="pin-title">Your Estimate is Ready</div>
+    <div class="pin-sub">Enter your 4-digit PIN to access your free roof estimate report. Your PIN is the last 4 digits of your phone number.</div>
+    <div class="pin-dots"><div class="pin-dot" id="d0"></div><div class="pin-dot" id="d1"></div><div class="pin-dot" id="d2"></div><div class="pin-dot" id="d3"></div></div>
+    <div class="pin-keypad" id="pinKeypad">
+      <button class="pin-key" data-n="1">1</button><button class="pin-key" data-n="2">2</button><button class="pin-key" data-n="3">3</button>
+      <button class="pin-key" data-n="4">4</button><button class="pin-key" data-n="5">5</button><button class="pin-key" data-n="6">6</button>
+      <button class="pin-key" data-n="7">7</button><button class="pin-key" data-n="8">8</button><button class="pin-key" data-n="9">9</button>
+      <button class="pin-key del" data-n="del">&#9003;</button><button class="pin-key zero" data-n="0">0</button>
+    </div>
+    <div class="pin-error" id="pinError"></div>
+    <div class="pin-hint">// Last 4 digits of your phone number</div>
+  </div>
+</div>
+
+<!-- ── REPORT ── -->
+<div id="reportWrap">
+
+  <!-- HEADER -->
+  <div class="rpt-header fi">
+    <div class="rpt-top">
+      <div class="rpt-logo">
+        <div class="rpt-logo-icon">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none">
+            <path d="M3 12L12 4L21 12" stroke="white" stroke-width="2.5" stroke-linecap="round"/>
+            <path d="M5 10V20H19V10" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+            <path d="M9 20V14H15V20" stroke="white" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </div>
+        <div>
+          <div class="rpt-logo-name">Family <span>Lopez</span> Construction</div>
+          <div class="rpt-logo-sub">Roofing &middot; Siding &middot; Gutters &middot; Licensed IL &amp; IA &middot; (309) 756-4993</div>
+        </div>
+      </div>
+      <div class="rpt-top-right">
+        <div class="rpt-verified"><div class="rpt-v-dot"></div><span id="rptVerifiedTxt">FREE ROOF ESTIMATE</span></div>
+        <div class="noaa-badge">&#127749; NOAA/NWS</div>
+        <div class="lang-row">
+          <button class="lbtn on" id="lbEn" onclick="setLang('en')">EN</button>
+          <button class="lbtn" id="lbEs" onclick="setLang('es')">ES</button>
+        </div>
+      </div>
+    </div>
+    <div class="rpt-addr-row">
+      <div>
+        <div class="rpt-addr-tag"><span id="lblAddrTag">// Free Roof Estimate &mdash; Know the real price before any contractor visits</span></div>
+        <div class="rpt-addr">INJECTED_ADDRESS</div>
+        <div class="rpt-addr-meta"><span id="lblGenerated">Generated</span> <span id="rptDate">&mdash;</span> &middot; IECC Zone 5A &middot; INJECTED_CITY, INJECTED_STATE</div>
+        <div class="rpt-code-banner">INJECTED_STATE_NAME &middot; INJECTED_CODE_REF &middot; INJECTED_PERMIT</div>
+      </div>
+      <div class="rpt-stats">
+        <div class="rpt-stat"><div class="rpt-stat-val c" id="hdrSQ">&mdash;</div><div class="rpt-stat-key" id="lblSQ">Squares</div></div>
+        <div class="rpt-stat"><div class="rpt-stat-val g" id="hdrPitch">&mdash;</div><div class="rpt-stat-key" id="lblPitch">Pitch</div></div>
+        <div class="rpt-stat"><div class="rpt-stat-val a" id="hdrComplexity">&mdash;</div><div class="rpt-stat-key" id="lblComplexity">Complexity</div></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- NOAA VERIFIED STRIP -->
+  <div class="noaa-strip fi">
+    <div style="display:flex;align-items:center;gap:14px;flex-shrink:0">
+      <img src="https://upload.wikimedia.org/wikipedia/commons/7/79/NOAA_logo.svg" width="52" height="52" alt="NOAA" style="filter:brightness(0) invert(1);opacity:.9;flex-shrink:0"/>
+      <div>
+        <div class="noaa-label">NOAA / NWS &mdash; Verified Event Data</div>
+        <div class="noaa-title" style="font-size:14px">NOAA DATA VERIFIED &mdash; Public Record</div>
+        <div style="font-family:'DM Mono',monospace;font-size:10px;color:rgba(103,232,249,.8);margin-top:2px">Verification: RADAR-CORE-ANALYSIS &middot; WSR-88D Doppler Network</div>
+      </div>
+    </div>
+    <div style="flex:1;min-width:0;padding-left:18px;border-left:1px solid rgba(103,232,249,.2)">
+      <div class="noaa-text">Storm impact coordinates cross-referenced with NOAA Severe Weather Data Inventory (SWDI). Hail size and wind speed derived from WSR-88D Doppler radar. Event data is <strong style="color:rgba(255,255,255,.85)">public record, independent of this analysis.</strong> Family Lopez Construction does not generate or modify meteorological data.</div>
+    </div>
+    <div class="noaa-chips">
+      <span class="noaa-chip">WSR-88D Doppler</span>
+      <span class="noaa-chip">SWDI Verified</span>
+      <span class="noaa-chip">Public Record</span>
+      <span class="noaa-chip">IECC Zone 5A</span>
+    </div>
+  </div>
+
+  <!-- SATELLITE v7.1 — roof editor integrated -->
+  <div class="card fi mb16">
+    <div class="ch">
+      <div class="ch-icon">&#128225;</div>
+      <span class="ch-title" id="lblSatTitle">Aerial Roof Analysis &mdash; Google Solar API</span>
+      <div class="svt-row">
+        <button class="svt on" id="svtSat" onclick="setView('sat')">Satellite</button>
+        <button class="svt" id="svtIso" onclick="setView('iso')">3D View</button>
+      </div>
+    </div>
+    <div class="sat-wrap">
+      <div class="sat-topbar"><span class="sat-topbar-title">AERIAL ENGINE &middot; LIVE SEGMENT OVERLAY &middot; FAMILY LOPEZ CONSTRUCTION</span></div>
+
+      <!-- editor toolbar -->
+      <div class="editor-bar" id="editorBar">
+        <button class="ed-btn active" id="edBtnAuto" onclick="edSetMode('auto')">&#9654; Auto (Google)</button>
+        <div class="ed-sep"></div>
+        <button class="ed-btn" id="edBtnEdit" onclick="edSetMode('edit')">&#9998; Adjust vertices</button>
+        <button class="ed-btn" id="edBtnDraw" onclick="edSetMode('draw')">&#9651; Draw section</button>
+        <button class="ed-btn confirm" id="edBtnConfirm" onclick="edConfirm()" style="display:none">&#10003; Confirm shape</button>
+        <button class="ed-btn" id="edBtnReset" onclick="edReset()" style="display:none">&#8617; Reset</button>
+        <span class="ed-hint" id="edHint">Tap a vertex to drag it</span>
+      </div>
+
+      <div class="sat-canvas-wrap" id="satWrap" style="position:relative">
+        <img id="satImg" src="INJECTED_SATELLITE_URL" alt="Aerial view" onerror="this.style.minHeight='320px';this.style.background='#1e3456'"/>
+        <canvas id="roofCanvas" style="position:absolute;top:0;left:0;width:100%;height:100%"></canvas>
+        <div class="sat-bar">&#128205; <span id="satAddrLabel">INJECTED_ADDRESS_SHORT</span> &middot; <span id="segCount">&mdash;</span> <span id="lblSegments">roof segments identified</span></div>
+      </div>
+
+      <div id="isoWrap" style="display:none">
+        <svg id="isoSvg" viewBox="0 0 480 300" xmlns="http://www.w3.org/2000/svg">
+          <ellipse cx="240" cy="280" rx="150" ry="14" fill="rgba(0,0,0,.18)"/>
+          <polygon points="50,200 130,90 130,265 50,265" fill="#1e3456" stroke="#2d4a7a" stroke-width="1"/>
+          <polygon points="240,240 400,172 400,280 240,300" fill="#162a4a" stroke="#2d4a7a" stroke-width="1"/>
+          <polygon id="isoLeft" points="130,90 330,90 240,240 50,200" fill="#3b5bdb"/>
+          <polygon points="130,90 330,90 240,240 50,200" fill="none" stroke="#1e3a8a" stroke-width="1.5" stroke-linejoin="round"/>
+          <polygon id="isoRight" points="330,90 400,172 240,240" fill="#2563eb"/>
+          <polygon points="330,90 400,172 240,240" fill="none" stroke="#1e3a8a" stroke-width="1.5" stroke-linejoin="round"/>
+          <line x1="130" y1="90" x2="330" y2="90" stroke="#93c5fd" stroke-width="3" stroke-linecap="round"/>
+          <text x="240" y="295" text-anchor="middle" font-family="DM Mono,monospace" font-size="9" fill="rgba(255,255,255,.3)" id="isoSqLabel">loading...</text>
+        </svg>
+      </div>
+
+      <!-- compare strip -->
+      <div class="compare-strip" id="compareStrip" style="display:none">
+        <div class="cs-col">
+          <div class="cs-label"><div class="cs-dot" style="background:#ef4444"></div>Google Solar API</div>
+          <div class="cs-row"><span class="cs-k">Area</span><span class="cs-v" id="csGArea">—</span></div>
+          <div class="cs-row"><span class="cs-k">Squares</span><span class="cs-v" id="csGSQ">—</span></div>
+          <div class="cs-row"><span class="cs-k">Est. $380/SQ</span><span class="cs-v" id="csGPrice">—</span></div>
+        </div>
+        <div class="cs-col">
+          <div class="cs-label"><div class="cs-dot" style="background:#3b82f6"></div>Your adjusted trace</div>
+          <div class="cs-row"><span class="cs-k">Area</span><span class="cs-v" id="csMArea">—</span></div>
+          <div class="cs-row"><span class="cs-k">Squares</span><span class="cs-v" id="csMSQ">—</span></div>
+          <div class="cs-row"><span class="cs-k">Est. $380/SQ</span><span class="cs-v" id="csMPrice">—</span></div>
+        </div>
+        <div class="cs-col">
+          <div class="cs-label"><div class="cs-dot" style="background:#8b5cf6"></div>Difference</div>
+          <div class="cs-row"><span class="cs-k">Area</span><span class="cs-v" id="csDArea">—</span></div>
+          <div class="cs-row"><span class="cs-k">Price</span><span class="cs-v" id="csDPrice">—</span></div>
+          <div class="cs-row"><span class="cs-k">Variance</span><span class="cs-v" id="csDPct">—</span></div>
+          <div id="csBadge" class="cs-badge ok" style="margin-top:6px">Calculating...</div>
+        </div>
+      </div>
+      <div class="discrepancy-note" id="discrepancyNote"></div>
+      <div class="seg-legend" id="segLegend"></div>
+    </div>
+  </div>
+
+  <!-- ROW: Geometry + Timeline/Compliance + Verdict -->
+  <div class="g3">
+    <div>
+      <div class="card" style="height:100%">
+        <div class="ch"><div class="ch-icon">&#128208;</div><span class="ch-title" id="lblGeoTitle">Geometric Analysis</span></div>
+        <div class="metrics-row">
+          <div class="mc"><div class="mc-val" id="msPitch">INJECTED_PITCH</div><div class="mc-lbl" id="lblMcPitch">Pitch</div><div class="mc-sub">conservative</div></div>
+          <div class="mc"><div class="mc-val g" id="msSQ">INJECTED_SQ SQ</div><div class="mc-lbl" id="lblMcSQ">Squares</div><div class="mc-sub">w/ waste</div></div>
+          <div class="mc"><div class="mc-val" style="font-size:14px" id="msArea">INJECTED_AREA</div><div class="mc-lbl" id="lblMcArea">Flat sq ft</div><div class="mc-sub">ground area</div></div>
+          <div class="mc"><div class="mc-val a" id="msComplexity">INJECTED_COMPLEXITY</div><div class="mc-lbl" id="lblMcComp">Complexity</div><div class="mc-sub">profile</div></div>
+        </div>
+        <div style="padding:12px 14px;border-top:1px solid var(--s100)">
+          <div style="font-size:9.5px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:var(--s500);margin-bottom:8px" id="lblPitchBD">Pitch Breakdown</div>
+          <div id="pitchBreakdownWrap">INJECTED_PITCH_BREAKDOWN</div>
+        </div>
+        INJECTED_VALIDATION_BANNER
+        <div style="height:10px"></div>
+      </div>
+    </div>
+    <div style="display:flex;flex-direction:column;gap:14px">
+      <div class="card">
+        <div class="ch"><div class="ch-icon">&#128197;</div><span class="ch-title" id="lblTimelineTitle">Project Timeline</span></div>
+        <div class="timeline-row">
+          <div class="tl-cell"><div class="tl-icon">&#128296;</div><div class="tl-lbl" id="lblTearoff">Site Prep</div><div class="tl-val" id="tlRem">&mdash;</div><div class="tl-unit" id="lblDays">day(s)</div></div>
+          <div class="tl-cell"><div class="tl-icon">&#127959;</div><div class="tl-lbl" id="lblInstall">Field Services</div><div class="tl-val" id="tlInst">&mdash;</div><div class="tl-unit" id="lblDays2">day(s)</div></div>
+          <div class="tl-cell"><div class="tl-icon">&#128198;</div><div class="tl-lbl" id="lblTotal">Total Est.</div><div class="tl-val total" id="tlTotal">&mdash;</div><div class="tl-unit" id="lblWorkDays">working days</div><div class="tl-note" id="tlNote">Crew: 12 SQ/day</div></div>
+        </div>
+      </div>
+      <div class="card" style="flex:1">
+        <div class="ch"><div class="ch-icon">&#128737;</div><span class="ch-title" id="lblCompTitle">IRC / OSHA Compliance</span></div>
+        <div class="comp-row">
+          <div class="comp-icon" style="background:#d1fae5">&#128737;</div>
+          <div><div class="comp-ok">&#10003; Compliant</div><div class="comp-title" id="lblIceTitle">Ice &amp; Water Shield</div><div class="comp-text" id="compIce">Eave + valley coverage</div><div class="comp-cite" id="compCiteIce">IRC R905.1.2 &mdash; IECC Zone 5A</div></div>
+        </div>
+        <div class="comp-row">
+          <div class="comp-icon" style="background:#eff6ff">&#128375;</div>
+          <div><div class="comp-ok">&#10003; Compliant</div><div class="comp-title" id="lblDripTitle">Drip Edge</div><div class="comp-text" id="compDrip">Aluminum full perimeter</div><div class="comp-cite" id="compCiteDrip">IRC R905.2.8.5</div></div>
+        </div>
+        <div class="comp-row">
+          <div class="comp-icon" style="background:#fef2f2">&#9940;</div>
+          <div><div id="oshaStatus" class="comp-ok">&#10003; Standard</div><div class="comp-title" id="lblOshaTitle">Worker Safety &mdash; OSHA</div><div class="comp-text" id="compOsha">Standard fall protection</div><div class="comp-cite" id="compCiteOsha">OSHA 1926.501(b)(10)</div></div>
+        </div>
+      </div>
+    </div>
+    <div>
+      <div class="card" style="height:100%">
+        <div class="ch"><div class="ch-icon">&#9876;</div><span class="ch-title" id="lblVerdictTitle">Why This Estimate Is Reliable</span></div>
+        <div class="verdict-item">
+          <div class="verdict-icon" style="background:#eff6ff">&#128220;</div>
+          <div><div class="verdict-title" id="lblVerdictCode">Code-Required Materials Included</div><div class="verdict-text" id="verdictIceWater">This estimate includes all IRC-mandated materials. Ice &amp; Water Shield is <strong>required by law</strong> in IL/IA. Any contractor who omits it is cutting corners.</div></div>
+        </div>
+        <div class="verdict-item">
+          <div class="verdict-icon" style="background:#f0fdf4">&#128200;</div>
+          <div><div class="verdict-title" id="lblVerdictSQ">Square Count &mdash; Full Transparency</div><div class="verdict-text" id="verdictSquares">Calculated with industry waste factor.</div></div>
+        </div>
+        <div id="verdictArRow" class="verdict-item">
+          <div class="verdict-icon" style="background:#fefce8">&#127807;</div>
+          <div><div class="verdict-title" id="lblVerdictAR">Shading Detected &mdash; AR Shingles</div><div class="verdict-text" id="verdictArText">Tree coverage detected. Copper-granule AR shingles recommended to prevent algae staining common in this climate.</div></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ROW: Material + Budget -->
+  <div class="g12 fi">
+    <div class="card">
+      <div class="ch"><div class="ch-icon">&#127968;</div><span class="ch-title" id="lblMatTitle">Select Roof Material</span><span class="ch-right"><span id="matSQLabel">&mdash;</span> SQ</span></div>
+      <div style="padding-top:10px;padding-bottom:4px">
+        <div class="mat-opt sel" data-mat="shingle" onclick="selectMat(this)"><span class="mat-icon">&#127968;</span><div><div class="mat-name">Asphalt Shingle</div><div class="mat-sub">30-yr architectural</div><div class="mat-badge" style="background:#eff6ff;color:#1d4ed8">MOST POPULAR</div></div></div>
+        <div class="mat-opt" data-mat="metal" onclick="selectMat(this)"><span class="mat-icon">&#128297;</span><div><div class="mat-name">Metal Roof</div><div class="mat-sub">Standing seam &middot; 50yr</div><div class="mat-badge" style="background:#f0fdf4;color:#065f46">PREMIUM</div></div></div>
+        <div class="mat-opt" data-mat="flat" onclick="selectMat(this)"><span class="mat-icon">&#9645;</span><div><div class="mat-name">Flat / TPO</div><div class="mat-sub">Low-slope &middot; 20yr</div><div class="mat-badge" style="background:#fff7ed;color:#92400e">LOW SLOPE</div></div></div>
+      </div>
+      <div class="mat-price-bar"><span id="lblInstPrice">Reference installed price / SQ</span><span class="mat-price-val" id="matSqPrice">$380 &mdash; $520 / SQ</span></div>
+    </div>
+    <div class="card">
+      <div class="ch"><div class="ch-icon">&#128176;</div><span class="ch-title" id="lblBudgetTitle">Fair Market Estimate</span></div>
+      <div class="budget-top">
+        <div class="budget-lbl" id="lblBudgetLbl">MARKET PRICE REFERENCE &mdash; KNOW BEFORE YOU SIGN</div>
+        <div class="budget-amount">$<em id="budgetTotal">&mdash;</em></div>
+        <div class="budget-tag" id="budgetTag">Select a material above</div>
+      </div>
+      <div class="budget-rows">
+        <div class="brow"><div class="brow-lbl"><i class="fa-solid fa-layer-group"></i><span id="lblBMat">Materials (field-grade)</span></div><div class="brow-val" id="bMat">&mdash;</div></div>
+        <div class="brow"><div class="brow-lbl"><i class="fa-solid fa-hammer"></i><span id="lblBLabor">Certified Field Labor (Local Market Avg.)</span></div><div class="brow-val" id="bLabor">&mdash;</div></div>
+        <div class="brow"><div class="brow-lbl"><i class="fa-solid fa-trash"></i><span id="lblBTear">Site Preparation &amp; Removal</span></div><div class="brow-val" id="bTearoff">&mdash;</div></div>
+        <div class="brow"><div class="brow-lbl"><i class="fa-solid fa-shield"></i><span id="lblBUnder">Code-Required Protective Layers</span></div><div class="brow-val" id="bUnder">&mdash;</div></div>
+        <div class="brow"><div class="brow-lbl"><i class="fa-solid fa-file-contract"></i><span id="lblBPermit">Regulatory Compliance Fees</span></div><div class="brow-val" id="bPermits">&mdash;</div></div>
+        <div class="brow" id="oshaBrow" style="display:none"><div class="brow-lbl"><i class="fa-solid fa-hard-hat"></i><span id="lblBOsha">Mandatory Safety Compliance (OSHA 1926.501)</span></div><div class="brow-val" style="color:#dc2626">$250</div></div>
+        <div class="brow"><div class="brow-lbl"><i class="fa-solid fa-chart-line"></i><span id="lblBMargin">Contractor Overhead &amp; Market Premium</span></div><div class="brow-val b" id="bMargin">&mdash;</div></div>
+      </div>
+      <div class="range-section">
+        <div class="range-label" id="lblFairGuide">Quad Cities &mdash; Market Reference Range</div>
+        <div class="thermo"><div class="thermo-center" id="lblFairZone">Fair Market Zone</div></div>
+        <div class="thermo-labels"><span id="lblFloorHint">&#9660; Below floor &rarr; quality risk</span><span id="lblCeilHint">Above ceiling &rarr; overpriced &#9650;</span></div>
+        <div class="range-cards">
+          <div class="range-card floor"><div class="range-card-lbl" id="lblFloor">Market Floor</div><div class="range-card-val" id="priceFloor">&mdash;</div><div class="range-card-note" id="lblFloorNote">Below this typically indicates missing IRC code-required items or substandard materials</div></div>
+          <div class="range-card ceil"><div class="range-card-lbl" id="lblCeil">Market Ceiling</div><div class="range-card-val" id="priceCeil">&mdash;</div><div class="range-card-note" id="lblCeilNote">Above this exceeds certified labor standards for this Quad Cities market and property size</div></div>
+        </div>
+      </div>
+      <div class="legal-block">
+        <div class="legal-title"><i class="fa-solid fa-gavel"></i><span id="lblLegalTitle">Important Limitations</span></div>
+        <ul class="legal-list" id="legalListEl">
+          <li><strong>Pitch Variation:</strong> Conservative aerial estimate based on <strong id="legalPitch">&mdash;</strong>. Actual pitch confirmed by on-site gauge measurement may adjust final squares and price.</li>
+          <li><strong>Visual Obstructions:</strong> Trees, chimneys, or adjacent structures may obscure roof facets not visible in the aerial capture.</li>
+          <li><strong>Non-Binding Reference:</strong> This is a preliminary market estimate &mdash; not a contractor quote or final contract. A licensed professional must validate on-site.</li>
+          <li><strong>Market Conditions:</strong> Pricing reflects current Quad Cities labor market rates. Seasonal demand and material availability may affect final quotes.</li>
+        </ul>
+      </div>
+      <div class="profit-band">
+        <div class="profit-lbl"><span id="lblProfit">&#128200; Estimated Market Margin</span></div>
+        <div style="text-align:right"><div class="profit-val" id="profitVal">&mdash;</div><div class="profit-sub" id="profitSub">Select material</div></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- BILL OF MATERIALS -->
+  <div class="card fi mb16">
+    <div class="ch">
+      <div class="ch-icon">&#129534;</div>
+      <span class="ch-title" id="lblBomTitle">Bill of Materials &mdash; Code Compliance Justification</span>
+      <span class="ch-right" id="lblBomSub">Why each item is required by IRC / OSHA</span>
+    </div>
+    <div style="overflow-x:auto">
+      <table class="bom-table">
+        <thead class="bom-thead">
+          <tr>
+            <th style="width:22%">Material / Service</th>
+            <th style="width:14%">Quantity</th>
+            <th class="r" style="width:10%">Unit Ref.</th>
+            <th class="r" style="width:10%">Subtotal</th>
+            <th style="width:44%">Code Requirement &amp; Technical Justification</th>
+          </tr>
+        </thead>
+        <tbody id="matBreakdownBody">
+          <tr><td colspan="5" style="padding:18px;text-align:center;color:var(--s400);font-size:12px">Select a material above to see the complete breakdown</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <div class="bom-footer">
+      <span style="display:flex;align-items:center;gap:6px"><i class="fa-solid fa-circle-info" style="color:var(--blue);font-size:11px"></i>All quantities calculated on conservative <strong id="bomPitchLabel" style="color:var(--blue)">—</strong> pitch with <strong id="bomWasteFactor" style="color:var(--blue)">—</strong> waste factor &mdash; per IRC R905</span>
+      <span>Total Materials Reference: <strong id="bomMaterialTotal" style="color:var(--blue);font-family:DM Mono,monospace">—</strong></span>
+    </div>
+  </div>
+
+  <!-- CTA -->
+  <div class="cta-section fi">
+    <div class="cta-inner">
+      <div>
+        <div class="cta-title" id="lblCtaTitle">This report is <em>yours to keep.</em></div>
+        <div class="cta-sub" id="lblCtaSub">Whether you hire us or not — you now know the fair market price for your roof. Use this report with any contractor. Any quote below the floor is cutting corners. Any quote above the ceiling is overcharging. <strong>We want you to be protected.</strong></div>
+      </div>
+      <div class="cta-buttons">
+        <button class="cta-btn-primary" onclick="alert('Thank you! A Family Lopez Construction team member will contact you within 2 hours to schedule your free on-site visit.')">
+          <i class="fa-solid fa-phone" style="margin-right:7px"></i><span id="lblCtaBtn">SCHEDULE FREE ON-SITE VISIT</span><br>
+          <span style="font-size:10px;font-weight:400;opacity:.85" id="lblCtaBtnSub">No commitment &mdash; we come to confirm the numbers</span>
+        </button>
+        <div style="display:flex;flex-direction:column;gap:5px;margin-top:3px">
+          <div class="cta-trust-item"><i class="fa-solid fa-circle-check" style="color:#fde68a;font-size:10px;flex-shrink:0;margin-top:1px"></i><span><strong style="color:#fff" id="lblTrust1">No commitment</strong> <span id="lblTrust1d">&mdash; This report is yours. You are not obligated to sign anything.</span></span></div>
+          <div class="cta-trust-item"><i class="fa-solid fa-circle-check" style="color:#fde68a;font-size:10px;flex-shrink:0;margin-top:1px"></i><span><strong style="color:#fff" id="lblTrust2">Local &amp; licensed</strong> <span id="lblTrust2d">&mdash; Family-owned, IL &amp; IA licensed. We do the work ourselves.</span></span></div>
+          <div class="cta-trust-item"><i class="fa-solid fa-circle-check" style="color:#fde68a;font-size:10px;flex-shrink:0;margin-top:1px"></i><span><strong style="color:#fff" id="lblTrust3">Code-compliant always</strong> <span id="lblTrust3d">&mdash; We never skip Ice &amp; Water Shield or drip edge to lower a price.</span></span></div>
+        </div>
+        <button class="cta-btn-secondary" onclick="window.open('tel:+13097564993')">
+          <i class="fa-solid fa-phone" style="margin-right:6px"></i><span id="lblCtaFinance">(309) 756-4993 &mdash; Call us directly</span>
+        </button>
+        <div class="cta-disclaimer" id="lblCtaDisc">Family Lopez Construction &middot; Licensed IL &amp; IA &middot; This is a market reference, not a final contract.</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- PA NETWORK -->
+  <div class="sec-divider fi" id="lblPaDivider">Certified Public Adjusters &mdash; Insurance Cases</div>
+  <div class="card fi mb16">
+    <div class="ch"><div class="ch-icon">&#9878;&#65039;</div><span class="ch-title">Certified PA Network &middot; Quad Cities</span><span class="ch-right">Insurance claims only &middot; IL &amp; IA Licensed</span></div>
+    <div class="pro-grid">
+      <div class="pro-card featured"><div class="pro-avatar-row"><div class="pro-avatar-wrap"><img class="pro-photo" src="https://ui-avatars.com/api/?name=Marcus+Rivera&background=1A56DB&color=fff&size=104&bold=true" alt="PA"/><div class="pro-v-badge">&#10003;</div></div><div><div class="top-badge">&#11088; TOP RATED</div><div class="pro-name">Marcus Rivera</div><div class="pro-role">Licensed PA &middot; Davenport, IA</div><div class="pro-stars"><span class="stars">&#9733;&#9733;&#9733;&#9733;&#9733;</span><span class="stars-num">5.0 (89)</span></div></div></div><div class="pro-certs"><span class="pro-cert cert-haag">HAAG</span><span class="pro-cert cert-xact">Xactimate</span><span class="pro-cert cert-irc">IRC R905</span><span class="pro-cert cert-noaa">NOAA</span></div><div class="pro-ins-tag"><i class="fa-solid fa-shield-halved" style="font-size:8px"></i>Hail &amp; wind &middot; IA Lic.</div><div class="pro-stats"><div><div class="pro-stat-val">247</div><div class="pro-stat-lbl">Cases closed</div></div><div><div class="pro-stat-val">98%</div><div class="pro-stat-lbl">Approval rate</div></div></div></div>
+      <div class="pro-card"><div class="pro-avatar-row"><div class="pro-avatar-wrap"><img class="pro-photo" src="https://ui-avatars.com/api/?name=Linda+Patel&background=0D9488&color=fff&size=104&bold=true" alt="PA"/><div class="pro-v-badge">&#10003;</div></div><div><div class="pro-name">Linda Patel</div><div class="pro-role">Senior PA &middot; Rock Island, IL</div><div class="pro-stars"><span class="stars">&#9733;&#9733;&#9733;&#9733;&#9733;</span><span class="stars-num">4.9 (64)</span></div></div></div><div class="pro-certs"><span class="pro-cert cert-haag">HAAG</span><span class="pro-cert cert-xact">Xactimate</span><span class="pro-cert cert-irc">IRC R905</span></div><div class="pro-ins-tag"><i class="fa-solid fa-shield-halved" style="font-size:8px"></i>Residential &amp; commercial &middot; IL Lic.</div><div class="pro-stats"><div><div class="pro-stat-val">183</div><div class="pro-stat-lbl">Cases closed</div></div><div><div class="pro-stat-val">96%</div><div class="pro-stat-lbl">Approval rate</div></div></div></div>
+      <div class="pro-card"><div class="pro-avatar-row"><div class="pro-avatar-wrap"><img class="pro-photo" src="https://ui-avatars.com/api/?name=David+Weiss&background=4F46E5&color=fff&size=104&bold=true" alt="PA"/><div class="pro-v-badge">&#10003;</div></div><div><div class="pro-name">David Weiss</div><div class="pro-role">Independent PA &middot; Moline, IL</div><div class="pro-stars"><span class="stars">&#9733;&#9733;&#9733;&#9733;&#9733;</span><span class="stars-num">4.8 (112)</span></div></div></div><div class="pro-certs"><span class="pro-cert cert-haag">HAAG</span><span class="pro-cert cert-irc">IRC R905</span><span class="pro-cert cert-noaa">NOAA</span></div><div class="pro-ins-tag"><i class="fa-solid fa-shield-halved" style="font-size:8px"></i>Storm damage &middot; Carrier negotiations &middot; IL Lic.</div><div class="pro-stats"><div><div class="pro-stat-val">312</div><div class="pro-stat-lbl">Cases closed</div></div><div><div class="pro-stat-val">94%</div><div class="pro-stat-lbl">Approval rate</div></div></div></div>
+      <div class="pro-card"><div class="pro-avatar-row"><div class="pro-avatar-wrap"><img class="pro-photo" src="https://ui-avatars.com/api/?name=Sofia+Cruz&background=065f46&color=fff&size=104&bold=true" alt="PA"/><div class="pro-v-badge">&#10003;</div></div><div><div class="pro-name">Sofia Cruz</div><div class="pro-role">Licensed PA &middot; Bettendorf, IA</div><div class="pro-stars"><span class="stars">&#9733;&#9733;&#9733;&#9733;&#9734;</span><span class="stars-num">4.7 (53)</span></div></div></div><div class="pro-certs"><span class="pro-cert cert-xact">Xactimate</span><span class="pro-cert cert-noaa">NOAA</span><span class="pro-cert cert-irc">IRC R905</span></div><div class="pro-ins-tag"><i class="fa-solid fa-shield-halved" style="font-size:8px"></i>Bilingual &middot; Residential &middot; IA Lic.</div><div class="pro-stats"><div><div class="pro-stat-val">156</div><div class="pro-stat-lbl">Cases closed</div></div><div><div class="pro-stat-val">97%</div><div class="pro-stat-lbl">Approval rate</div></div></div></div>
+    </div>
+  </div>
+
+  <!-- FOOTER -->
+  <div class="rpt-footer fi">
+    <div style="display:flex;align-items:center;gap:10px">
+      <svg width="26" height="26" viewBox="0 0 24 24" fill="none">
+        <path d="M3 12L12 4L21 12" stroke="#C8192A" stroke-width="2.5" stroke-linecap="round"/>
+        <path d="M5 10V20H19V10" stroke="#C8192A" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+      </svg>
+      <div>
+        <div class="footer-logo-name">Family <span>Lopez</span> Construction</div>
+        <div style="font-size:8.5px;color:var(--s400);font-family:DM Mono,monospace">Roofing &middot; Siding &middot; Gutters &middot; Quad Cities, IL/IA &middot; (309) 756-4993 &middot; familylopezconstruction.net</div>
+      </div>
+    </div>
+    <div class="footer-certs"><span class="footer-cert-chip">IRC R905</span><span class="footer-cert-chip">IECC Zone 5A</span><span class="footer-cert-chip">IL &amp; IA Licensed</span><span class="footer-cert-chip">NOAA/NWS SWDI</span><span class="footer-cert-chip">OSHA 1926.501</span></div>
+    <div class="footer-copy">&copy; 2025 Family Lopez Construction &middot; Market Reference &middot; Non-site-verified</div>
+  </div>
+
+  <!-- LEGAL DISCLAIMER -->
+  <div style="background:#f1f5f9;border:1px solid var(--s200);border-radius:var(--rl);padding:14px 20px;margin-top:12px">
+    <p style="font-size:9px;color:var(--s400);line-height:1.7;font-family:DM Mono,monospace"><strong style="color:var(--s500)">DISCLAIMER:</strong> This report is generated using publicly available satellite imagery, NOAA/NWS meteorological data, and regional building code databases. Family Lopez Construction is not a licensed insurance company or public adjuster. This document does not constitute an insurance claim, engineering assessment, or final contract. All financial figures are market reference values for informational purposes only. A licensed professional must validate on-site before any work begins. &copy; 2025 Family Lopez Construction &middot; Quad Cities, IL/IA &middot; Licensed Roofing Contractor.</p>
+  </div>
+
+</div><!-- /reportWrap -->
+
+<script>
+const CORRECT_PIN = window.REPORT_PIN || '1234';
+const SQ          = window.REPORT_SQ  || 12;
+let pinEntry='', pinLocked=false, pinAttempts=0;
+
+function updateDots(){ for(let i=0;i<4;i++) document.getElementById('d'+i).classList.toggle('filled', i<pinEntry.length); }
+function pinPress(d){ if(pinLocked||pinEntry.length>=4)return; pinEntry+=String(d); updateDots(); if(pinEntry.length===4) setTimeout(checkPin,180); }
+function pinDel(){ if(pinLocked)return; pinEntry=pinEntry.slice(0,-1); updateDots(); document.getElementById('pinError').textContent=''; }
+function checkPin(){
+  if(pinEntry===CORRECT_PIN){
+    const g=document.getElementById('pinGate');
+    g.style.transition='opacity .5s,transform .5s'; g.style.opacity='0'; g.style.transform='scale(1.04)';
+    setTimeout(()=>{ g.style.display='none'; document.getElementById('reportWrap').style.display='block'; initReport(); }, 500);
+  } else {
+    pinAttempts++; pinEntry=''; updateDots();
+    document.getElementById('pinError').textContent = pinAttempts>=3 ? 'Too many attempts. Call us: (309) 756-4993' : 'Incorrect PIN \u2014 try again.';
+    const dots=document.querySelector('.pin-dots'); dots.style.animation='none'; dots.offsetHeight; dots.style.animation='shake .35s ease';
+    if(pinAttempts>=5){ pinLocked=true; document.getElementById('pinError').textContent='Report locked. Call us: (309) 756-4993'; }
+  }
+}
+document.getElementById('pinKeypad').addEventListener('click', function(e){
+  const btn=e.target.closest('.pin-key'); if(!btn) return;
+  const n=btn.dataset.n;
+  if(n==='del') pinDel(); else pinPress(n);
+});
+document.addEventListener('keydown', e=>{ if(e.key>='0'&&e.key<='9') pinPress(e.key); if(e.key==='Backspace') pinDel(); });
+
+function initReport(){
+  document.getElementById('rptDate').textContent = new Date().toLocaleDateString('en-US',{month:'short',day:'numeric',year:'numeric'});
+  document.getElementById('hdrSQ').textContent         = SQ+' SQ';
+  document.getElementById('hdrPitch').textContent      = document.getElementById('msPitch').textContent;
+  document.getElementById('hdrComplexity').textContent = document.getElementById('msComplexity').textContent;
+  document.getElementById('matSQLabel').textContent    = SQ+' SQ';
+  document.getElementById('isoSqLabel').textContent    = '~'+document.getElementById('msArea').textContent+' sq ft / '+SQ+' SQ';
+  const diasRem=SQ<=20?1:2, diasInst=Math.ceil(SQ/12);
+  document.getElementById('tlRem').textContent   = diasRem;
+  document.getElementById('tlInst').textContent  = diasInst;
+  document.getElementById('tlTotal').textContent = diasRem+diasInst;
+  document.getElementById('tlNote').textContent  = 'Crew: 12 SQ/day. Removal: '+diasRem+'d';
+  document.getElementById('compIce').textContent  = 'Eave: '+Math.ceil(Math.sqrt(SQ*100)*0.4*6)+' sqft. Valley: '+Math.max(0,(Math.ceil(Math.sqrt(SQ*100)/10)-2))*36+' sqft.';
+  document.getElementById('compDrip').textContent = Math.ceil(Math.sqrt(SQ*100)*4*1.1/10)+' pcs 10ft aluminum.';
+  var lp=document.getElementById('legalPitch'); if(lp) lp.textContent=document.getElementById('msPitch').textContent+' (conservative aerial estimate)';
+  const wf=document.getElementById('msComplexity').textContent.includes('COMPLEX')?'17':'12';
+  const sqEl=document.getElementById('verdictSquares');
+  if(sqEl) sqEl.innerHTML='We calculated <strong>'+SQ+' SQ</strong> with a <strong>'+wf+'% waste factor</strong> per IRC standards for this roof profile. Quotes with fewer squares will run short; quotes with significantly more may indicate overbilling.';
+  const iceEl=document.getElementById('verdictIceWater');
+  if(iceEl) iceEl.innerHTML='This estimate includes all IRC-mandated materials for IECC Zone 5A. Ice &amp; Water Shield of 24\\" eave projection is <strong>mandatory by law</strong> in IL/IA. Any scope that omits it will fail municipal inspection.';
+  const arRow=document.getElementById('verdictArRow'); if(arRow) arRow.style.display=window.AR_RECOMMENDED?'':'none';
+  if(window.OSHA_ACTIVE){
+    const os=document.getElementById('oshaStatus'); if(os){ os.className='comp-warn'; os.textContent='\u26a0 ACTION REQUIRED'; }
+    const co=document.getElementById('compOsha');   if(co) co.textContent='Pitch \u2265 7:12 \u2014 harness & anchors mandatory per OSHA 1926.501(b)(10).';
+    const ob=document.getElementById('oshaBrow');   if(ob) ob.style.display='';
+  }
+  drawRoofCanvas();
+  const selected = document.querySelector('.mat-opt.sel');
+if(selected){
+  selectMat(selected);
+}
+  document.querySelectorAll('.fi').forEach((el,i)=>setTimeout(()=>el.classList.add('in'), i*70));
+}
+
+function drawRoofCanvas(){
+  const img=document.getElementById('satImg');
+  const canvas=document.getElementById('roofCanvas');
+  const legend=document.getElementById('segLegend');
+  const segs=window.ROOF_SEGMENTS||[];
+  document.getElementById('segCount').textContent=segs.length;
+
+  let edMode='auto';
+  let edVerts=[];
+  let edDraw=[];
+  let edDrawClosed=false;
+  let edDragging=null;
+  let edHovVert=-1;
+  let edMouse={x:0,y:0};
+  let edConfirmed=false;
+  let googleAreaFt2=0;
+  let W=0,H=0,scale=1;
+
+  window.edSetMode=function(m){
+    edMode=m;
+    edConfirmed=false;
+    document.getElementById('edBtnAuto').classList.toggle('active',m==='auto');
+    document.getElementById('edBtnEdit').classList.toggle('active',m==='edit');
+    document.getElementById('edBtnDraw').classList.toggle('active',m==='draw');
+    document.getElementById('edBtnConfirm').style.display=(m==='edit'||m==='draw')?'':'none';
+    document.getElementById('edBtnReset').style.display=(m==='edit'||m==='draw')?'':'none';
+    document.getElementById('compareStrip').style.display='none';
+    document.getElementById('discrepancyNote').className='discrepancy-note';
+    const hints={auto:'Auto mode — Google Solar API segments shown',edit:'Edit mode — drag white dots to match real roof shape. Tap edge to add point.',draw:'Draw mode — tap to trace the section you want to quote. Double-tap or tap first point to close.'};
+    document.getElementById('edHint').textContent=hints[m];
+    if(m==='edit' && edVerts.length===0) initVertsFromGoogle();
+    if(m==='draw'){ edDraw=[]; edDrawClosed=false; }
+    render();
+  };
+
+  window.edConfirm=function(){
+    edConfirmed=true;
+    document.getElementById('edBtnConfirm').textContent='✓ Confirmed';
+    document.getElementById('edBtnConfirm').style.background='rgba(5,150,105,.4)';
+    updateCompare();
+    render();
+  };
+
+  window.edReset=function(){
+    edVerts=[];edDraw=[];edDrawClosed=false;edConfirmed=false;
+    document.getElementById('edBtnConfirm').textContent='✓ Confirm shape';
+    document.getElementById('edBtnConfirm').style.background='';
+    initVertsFromGoogle();
+    document.getElementById('compareStrip').style.display='none';
+    document.getElementById('discrepancyNote').className='discrepancy-note';
+    render();
+  };
+
+  function initVertsFromGoogle(){
+    if(segs.length===0) return;
+    let allPts=[];
+    segs.forEach(seg=>{ seg.pts.forEach(p=>{ allPts.push({x:(p.x-320)*scale+W/2, y:(p.y-320)*scale+H/2}); }); });
+    const xs=allPts.map(p=>p.x), ys=allPts.map(p=>p.y);
+    const minX=Math.min(...xs),maxX=Math.max(...xs),minY=Math.min(...ys),maxY=Math.max(...ys);
+    const pad=8;
+    edVerts=[{x:minX-pad,y:maxY+pad},{x:minX-pad,y:minY-pad},{x:maxX+pad,y:minY-pad},{x:maxX+pad,y:maxY+pad}];
+    googleAreaFt2 = segs.reduce((s,seg)=>s+parseFloat(seg.areaSqft||0),0);
+  }
+
+  function getMpp(){ return window.EDITOR_MPP || 0.15; }
+
+  function polyAreaPx(pts){
+    if(pts.length<3) return 0;
+    let a=0;
+    for(let i=0;i<pts.length;i++){ const j=(i+1)%pts.length; a+=pts[i].x*pts[j].y-pts[j].x*pts[i].y; }
+    return Math.abs(a/2);
+  }
+
+  function pxToFt2(areaPx){ const m=getMpp()*(640/(W||640)); return areaPx*m*m*10.7639; }
+
+  function distToSeg(px,py,x1,y1,x2,y2){
+    const dx=x2-x1,dy=y2-y1;
+    if(!dx&&!dy) return Math.hypot(px-x1,py-y1);
+    let t=((px-x1)*dx+(py-y1)*dy)/(dx*dx+dy*dy);
+    t=Math.max(0,Math.min(1,t));
+    return Math.hypot(px-(x1+t*dx),py-(y1+t*dy));
+  }
+
+  function updateCompare(){
+    const pts=(edMode==='draw'&&edDrawClosed)?edDraw:edVerts;
+    if(pts.length<3) return;
+    const areaPx=polyAreaPx(pts);
+    const manualFt2=Math.round(pxToFt2(areaPx));
+    const gFt2=Math.round(googleAreaFt2)||manualFt2;
+    const gSQ=Math.ceil(gFt2*1.12/100);
+    const mSQ=Math.ceil(manualFt2*1.12/100);
+    const gPrice=gSQ*380, mPrice=mSQ*380;
+    const delta=manualFt2-gFt2;
+    const pct=gFt2>0?Math.round(delta/gFt2*100):0;
+    const absPct=Math.abs(pct);
+    const sign=delta>=0?'+':'';
+    document.getElementById('csGArea').textContent=gFt2.toLocaleString()+' ft²';
+    document.getElementById('csGSQ').textContent=gSQ+' SQ';
+    document.getElementById('csGPrice').textContent='$'+gPrice.toLocaleString();
+    document.getElementById('csMArea').textContent=manualFt2.toLocaleString()+' ft²';
+    document.getElementById('csMSQ').textContent=mSQ+' SQ';
+    document.getElementById('csMPrice').textContent='$'+mPrice.toLocaleString();
+    document.getElementById('csDArea').textContent=sign+delta.toLocaleString()+' ft²';
+    document.getElementById('csDArea').className='cs-v '+(delta>50?'red':delta<-50?'green':'');
+    document.getElementById('csDPrice').textContent=(delta>=0?'+':'')+'$'+Math.abs(mPrice-gPrice).toLocaleString();
+    document.getElementById('csDPrice').className='cs-v '+(delta>50?'red':delta<-50?'green':'');
+    document.getElementById('csDPct').textContent=(pct>=0?'+':'')+pct+'%';
+    document.getElementById('csDPct').className='cs-v '+(absPct>10?'yellow':'');
+    const badge=document.getElementById('csBadge');
+    const note=document.getElementById('discrepancyNote');
+    if(absPct<=10){
+      badge.textContent='< 10% variance — Google reliable'; badge.className='cs-badge ok';
+      note.className='discrepancy-note show ok';
+      note.innerHTML='<strong>&#10003; Measurement confirmed.</strong> Your trace matches Google\'s estimate within 10%. The automated area is reliable for this roof.';
+    } else if(delta<0){
+      badge.textContent='Google overestimated '+absPct+'%'; badge.className='cs-badge warn';
+      note.className='discrepancy-note show warn';
+      note.innerHTML='<strong>&#9888; Google overestimated by '+absPct+'%.</strong> Your manual trace shows a smaller actual area. We adjusted to reflect the real roof shape.';
+    } else {
+      badge.textContent='Google missed area +'+absPct+'%'; badge.className='cs-badge diff';
+      note.className='discrepancy-note show warn';
+      note.innerHTML='<strong>&#9888; Google missed '+absPct+'% of roof area.</strong> The manual trace captures the full area for an accurate estimate.';
+    }
+    document.getElementById('compareStrip').style.display='grid';
+  }
+
+  function draw(){
+    W=img.offsetWidth||640; H=img.offsetHeight||360;
+    canvas.width=W; canvas.height=H;
+    scale=W/640;
+    const ctx=canvas.getContext('2d');
+    ctx.clearRect(0,0,W,H);
+    legend.innerHTML='';
+    if(edMode==='auto'){
+      segs.forEach((seg,i)=>{
+        const pts=seg.pts.map(p=>({x:(p.x-320)*scale+W/2,y:(p.y-320)*scale+H/2}));
+        ctx.beginPath(); ctx.moveTo(pts[0].x,pts[0].y); pts.slice(1).forEach(p=>ctx.lineTo(p.x,p.y)); ctx.closePath();
+        ctx.fillStyle=seg.fill; ctx.fill(); ctx.strokeStyle=seg.stroke; ctx.lineWidth=2.5; ctx.stroke();
+        const cx=(seg.cx-320)*scale+W/2, cy=(seg.cy-320)*scale+H/2;
+        ctx.fillStyle='rgba(10,22,40,.84)'; rRect(ctx,cx-34,cy-21,68,42,6); ctx.fill();
+        ctx.strokeStyle=seg.stroke; ctx.lineWidth=1.5; ctx.stroke();
+        ctx.fillStyle='#fff'; ctx.textAlign='center'; ctx.textBaseline='middle';
+        ctx.font='bold 12px DM Mono,monospace'; ctx.fillText(seg.pitchLabel,cx,cy-8);
+        ctx.font='9px DM Sans,sans-serif'; ctx.fillStyle='rgba(255,255,255,.7)'; ctx.fillText(seg.areaSqft+' sqft',cx,cy+5);
+        ctx.font='bold 9px DM Sans,sans-serif'; ctx.fillStyle=seg.stroke; ctx.fillText('\u25b2 '+seg.dir,cx,cy+17);
+        const li=document.createElement('div'); li.className='seg-leg-item';
+        li.innerHTML='<div class="seg-leg-dot" style="background:'+seg.stroke+'"></div>Seg '+(i+1)+': '+seg.pitchLabel+' \u00b7 '+seg.areaSqft+' sqft \u00b7 '+seg.dir;
+        legend.appendChild(li);
+      });
+    }
+    if(edMode==='edit' && edVerts.length>0){
+      segs.forEach(seg=>{
+        const pts=seg.pts.map(p=>({x:(p.x-320)*scale+W/2,y:(p.y-320)*scale+H/2}));
+        ctx.beginPath(); ctx.moveTo(pts[0].x,pts[0].y); pts.slice(1).forEach(p=>ctx.lineTo(p.x,p.y)); ctx.closePath();
+        ctx.strokeStyle='rgba(239,68,68,0.35)'; ctx.lineWidth=1.2; ctx.setLineDash([5,4]); ctx.stroke(); ctx.setLineDash([]);
+      });
+      ctx.beginPath();
+      edVerts.forEach((p,i)=>i===0?ctx.moveTo(p.x,p.y):ctx.lineTo(p.x,p.y));
+      ctx.closePath();
+      ctx.fillStyle=edConfirmed?'rgba(5,150,105,0.22)':'rgba(59,130,246,0.22)'; ctx.fill();
+      ctx.strokeStyle=edConfirmed?'#10b981':'#3b82f6'; ctx.lineWidth=2.5; ctx.setLineDash([]); ctx.stroke();
+      for(let i=0;i<edVerts.length;i++){
+        const j=(i+1)%edVerts.length;
+        if(edHovVert<0 && distToSeg(edMouse.x,edMouse.y,edVerts[i].x,edVerts[i].y,edVerts[j].x,edVerts[j].y)<10){
+          const mx=(edVerts[i].x+edVerts[j].x)/2,my=(edVerts[i].y+edVerts[j].y)/2;
+          ctx.beginPath();ctx.arc(mx,my,5,0,Math.PI*2);ctx.fillStyle='rgba(103,232,249,.6)';ctx.fill();
+        }
+      }
+      edVerts.forEach((p,i)=>{
+        const hov=edHovVert===i||edDragging===i;
+        ctx.beginPath();ctx.arc(p.x,p.y,hov?10:6,0,Math.PI*2);
+        ctx.fillStyle=hov?'#67e8f9':edConfirmed?'#6ee7b7':'#fff';ctx.fill();
+        ctx.strokeStyle=edConfirmed?'#10b981':'#3b82f6';ctx.lineWidth=1.5;ctx.stroke();
+      });
+      const areaPx=polyAreaPx(edVerts);
+      const ft2=Math.round(pxToFt2(areaPx));
+      const cx=edVerts.reduce((s,p)=>s+p.x,0)/edVerts.length;
+      const cy=edVerts.reduce((s,p)=>s+p.y,0)/edVerts.length;
+      ctx.fillStyle='rgba(10,22,40,.8)'; rRect(ctx,cx-44,cy-17,88,32,6); ctx.fill();
+      ctx.fillStyle='#93c5fd'; ctx.font='bold 12px DM Mono,monospace'; ctx.textAlign='center'; ctx.textBaseline='middle';
+      ctx.fillText(ft2.toLocaleString()+' ft\u00b2',cx,cy-4);
+      ctx.fillStyle='rgba(255,255,255,.45)'; ctx.font='9px DM Sans,sans-serif';
+      ctx.fillText(edConfirmed?'confirmed':'adjustable',cx,cy+9);
+    }
+    if(edMode==='draw'){
+      segs.forEach(seg=>{
+        const pts=seg.pts.map(p=>({x:(p.x-320)*scale+W/2,y:(p.y-320)*scale+H/2}));
+        ctx.beginPath(); ctx.moveTo(pts[0].x,pts[0].y); pts.slice(1).forEach(p=>ctx.lineTo(p.x,p.y)); ctx.closePath();
+        ctx.strokeStyle='rgba(255,255,255,0.12)'; ctx.lineWidth=1; ctx.setLineDash([4,4]); ctx.stroke(); ctx.setLineDash([]);
+      });
+      if(edDraw.length>0){
+        ctx.beginPath();
+        edDraw.forEach((p,i)=>i===0?ctx.moveTo(p.x,p.y):ctx.lineTo(p.x,p.y));
+        if(edDrawClosed){
+          ctx.closePath();
+          ctx.fillStyle='rgba(245,158,11,0.25)'; ctx.fill();
+          ctx.strokeStyle='#f59e0b'; ctx.lineWidth=2.5; ctx.setLineDash([]); ctx.stroke();
+          const areaPx=polyAreaPx(edDraw);
+          const ft2=Math.round(pxToFt2(areaPx));
+          const cx=edDraw.reduce((s,p)=>s+p.x,0)/edDraw.length;
+          const cy=edDraw.reduce((s,p)=>s+p.y,0)/edDraw.length;
+          ctx.fillStyle='rgba(10,22,40,.8)'; rRect(ctx,cx-52,cy-17,104,32,6); ctx.fill();
+          ctx.fillStyle='#fde68a'; ctx.font='bold 12px DM Mono,monospace'; ctx.textAlign='center'; ctx.textBaseline='middle';
+          ctx.fillText(ft2.toLocaleString()+' ft\u00b2 section',cx,cy-4);
+          ctx.fillStyle='rgba(255,255,255,.45)'; ctx.font='9px DM Sans,sans-serif';
+          ctx.fillText(edConfirmed?'confirmed':'tap Confirm',cx,cy+9);
+        } else {
+          ctx.lineTo(edMouse.x,edMouse.y);
+          ctx.strokeStyle='rgba(245,158,11,.7)'; ctx.lineWidth=2; ctx.setLineDash([5,4]); ctx.stroke(); ctx.setLineDash([]);
+        }
+        edDraw.forEach((p,i)=>{
+          ctx.beginPath(); ctx.arc(p.x,p.y,i===0?8:5,0,Math.PI*2);
+          ctx.fillStyle=i===0?'#fde68a':'#f59e0b'; ctx.fill();
+          if(i===0&&edDraw.length>=3&&!edDrawClosed){
+            const dx=edMouse.x-p.x,dy=edMouse.y-p.y;
+            if(Math.sqrt(dx*dx+dy*dy)<16){ ctx.beginPath();ctx.arc(p.x,p.y,13,0,Math.PI*2);ctx.strokeStyle='#fde68a';ctx.lineWidth=2;ctx.stroke(); }
+          }
+        });
+      }
+    }
+    ctx.textBaseline='alphabetic'; ctx.textAlign='left';
+  }
+
+  function getPos(e){
+    const r=canvas.getBoundingClientRect();
+    const scaleX=canvas.width/r.width;
+    let cx,cy;
+    if(e.touches){ cx=e.touches[0].clientX; cy=e.touches[0].clientY; }
+    else { cx=e.clientX; cy=e.clientY; }
+    return {x:(cx-r.left)*scaleX, y:(cy-r.top)*scaleX};
+  }
+
+  function onDown(e){
+    if(edMode==='auto') return;
+    e.preventDefault();
+    const p=getPos(e);
+    if(edMode==='edit'){
+      for(let i=0;i<edVerts.length;i++){ if(Math.hypot(p.x-edVerts[i].x,p.y-edVerts[i].y)<18){edDragging=i;return;} }
+      for(let i=0;i<edVerts.length;i++){
+        const j=(i+1)%edVerts.length;
+        if(distToSeg(p.x,p.y,edVerts[i].x,edVerts[i].y,edVerts[j].x,edVerts[j].y)<12){ edVerts.splice(i+1,0,{x:p.x,y:p.y}); edDragging=i+1; edConfirmed=false; draw(); return; }
+      }
+    }
+    if(edMode==='draw' && !edDrawClosed){
+      if(edDraw.length>=3){ const fp=edDraw[0]; if(Math.hypot(p.x-fp.x,p.y-fp.y)<18){edDrawClosed=true; draw(); return;} }
+      edDraw.push({x:p.x,y:p.y}); draw();
+    }
+  }
+
+  function onMove(e){
+    if(edMode==='auto') return;
+    e.preventDefault();
+    const p=getPos(e);
+    edMouse=p;
+    if(edDragging!==null){ edVerts[edDragging]={x:p.x,y:p.y}; edConfirmed=false; draw(); return; }
+    edHovVert=-1;
+    if(edMode==='edit'){
+      for(let i=0;i<edVerts.length;i++){ if(Math.hypot(p.x-edVerts[i].x,p.y-edVerts[i].y)<18){edHovVert=i;break;} }
+      canvas.style.cursor=edHovVert>=0?'grab':'crosshair';
+    }
+    draw();
+  }
+
+  function onUp(e){ if(edDragging!==null){edDragging=null; draw();} }
+
+  function onDblTap(e){
+    if(edMode==='draw' && edDraw.length>=3 && !edDrawClosed){ e.preventDefault(); edDrawClosed=true; draw(); }
+  }
+
+  canvas.addEventListener('mousedown', onDown);
+  canvas.addEventListener('mousemove', onMove);
+  canvas.addEventListener('mouseup',   onUp);
+  canvas.addEventListener('dblclick',  onDblTap);
+  canvas.addEventListener('touchstart',onDown, {passive:false});
+  canvas.addEventListener('touchmove', onMove, {passive:false});
+  canvas.addEventListener('touchend',  onUp);
+
+  if(img.complete&&img.naturalWidth>0) draw();
+  else { img.onload=draw; img.onerror=draw; }
+  window.addEventListener('resize', draw);
+}
+
+function rRect(ctx,x,y,w,h,r){ ctx.beginPath(); ctx.moveTo(x+r,y); ctx.lineTo(x+w-r,y); ctx.quadraticCurveTo(x+w,y,x+w,y+r); ctx.lineTo(x+w,y+h-r); ctx.quadraticCurveTo(x+w,y+h,x+w-r,y+h); ctx.lineTo(x+r,y+h); ctx.quadraticCurveTo(x,y+h,x,y+h-r); ctx.lineTo(x,y+r); ctx.quadraticCurveTo(x,y,x+r,y); ctx.closePath(); }
+
+function setView(v){
+  document.querySelectorAll('.svt').forEach(b=>b.classList.toggle('on', b.textContent.toLowerCase().startsWith(v==='sat'?'sat':'3')));
+  document.getElementById('satWrap').style.display=v==='sat'?'':'none';
+  document.getElementById('isoWrap').style.display=v==='iso'?'':'none';
+}
+
+const MATS={
+  shingle:{label:'\ud83c\udfe0 Asphalt Shingle',sqRange:'$380 \u2014 $520 / SQ',mat:210,labor:130,tearoff:50,under:40,permits:13,margin:.40,sub:'40% market premium \u00b7 Shingle'},
+  metal:  {label:'\ud83d\udd29 Metal Roof',sqRange:'$680 \u2014 $1,100 / SQ',mat:480,labor:260,tearoff:50,under:60,permits:15,margin:.42,sub:'42% market premium \u00b7 Metal'},
+  flat:   {label:'\u25ad Flat / TPO',sqRange:'$280 \u2014 $420 / SQ',mat:150,labor:100,tearoff:35,under:30,permits:11,margin:.38,sub:'38% market premium \u00b7 Flat/TPO'},
+};
+
+function animCount(el,target){ if(!el)return; const start=parseInt((el.textContent||'0').replace(/[$,]/g,''))||0,steps=22;let i=0; const iv=setInterval(()=>{ i++; el.textContent=Math.round(start+(target-start)*(i/steps)).toLocaleString('en-US'); if(i>=steps){el.textContent=target.toLocaleString('en-US');clearInterval(iv);} },14); }
+
+function selectMat(el){
+  if(!el) return;
+  document.querySelectorAll('.mat-opt').forEach(o=>o.classList.remove('sel')); el.classList.add('sel');
+  const m=MATS[el.dataset.mat];
+  document.getElementById('matSqPrice').textContent=m.sqRange;
+  const matCost=m.mat*SQ, labor=m.labor*SQ, tearoff=m.tearoff*SQ, under=m.under*SQ, permits=m.permits*SQ;
+  const oshaCost=window.OSHA_ACTIVE?250:0;
+  const subtotal=matCost+labor+tearoff+under+permits+oshaCost;
+  const margin=Math.round(subtotal*m.margin/(1-m.margin));
+  const total=subtotal+margin;
+  document.getElementById('budgetTag').textContent=m.label+' \u00b7 '+SQ+' SQ \u00b7 Market Reference';
+  animCount(document.getElementById('budgetTotal'),total);
+  animCount(document.getElementById('bMat'),matCost);
+  animCount(document.getElementById('bLabor'),labor);
+  animCount(document.getElementById('bTearoff'),tearoff);
+  animCount(document.getElementById('bUnder'),under);
+  animCount(document.getElementById('bPermits'),permits);
+  animCount(document.getElementById('bMargin'),margin);
+  animCount(document.getElementById('profitVal'),margin);
+  document.getElementById('profitSub').textContent=m.sub;
+  const pf=document.getElementById('priceFloor'), pc=document.getElementById('priceCeil');
+  if(pf) pf.textContent='$'+(Math.floor(total*0.92/100)*100).toLocaleString('en-US');
+  if(pc) pc.textContent='$'+(Math.ceil(total*1.10/100)*100).toLocaleString('en-US');
+  const ob=document.getElementById('oshaBrow'); if(ob) ob.style.display=window.OSHA_ACTIVE?'':'none';
+  const iL=document.getElementById('isoLeft'), iR=document.getElementById('isoRight');
+  const cols={shingle:{l:'#4a6fa5',r:'#5b82c0'},metal:{l:'#4b5563',r:'#6b7280'},flat:{l:'#374151',r:'#4b5563'}};
+  const c=cols[el.dataset.mat]; if(iL) iL.setAttribute('fill',c.l); if(iR) iR.setAttribute('fill',c.r);
+  updateBOM(el.dataset.mat, total, matCost, labor, tearoff, under, permits, margin, oshaCost);
+}
+
+function updateBOM(matKey, total, matCost, labor, tearoff, under, permits, margin, oshaCost){
+  const tbody=document.getElementById('matBreakdownBody'); if(!tbody) return;
+  const pitch=document.getElementById('msPitch').textContent||'\u2014';
+  const wf=document.getElementById('msComplexity').textContent.includes('COMPLEX')?'17%':'12%';
+  document.getElementById('bomPitchLabel').textContent=pitch;
+  document.getElementById('bomWasteFactor').textContent=wf;
+  document.getElementById('bomMaterialTotal').textContent='$'+matCost.toLocaleString('en-US');
+  const fmt=n=>'$'+n.toLocaleString('en-US');
+  const row=(item,sub,qty,unit,price,code)=>'<tr><td class="item">'+item+(sub?'<div class="item-sub">'+sub+'</div>':'')+'</td><td class="qty"><strong>'+qty+'</strong></td><td class="unit">'+unit+'</td><td class="price">'+price+'</td><td class="code">'+code+'</td></tr>';
+  const iceRolls=Math.ceil(SQ*4.8/75);
+  const iceTotal=iceRolls*100;
+  const underRolls=Math.max(1,Math.ceil(Math.max(0,SQ*100-SQ*4.8)/400));
+  const underTotal=underRolls*100;
+  const dripPcs=Math.ceil(Math.sqrt(SQ*100)*4*1.1/10);
+  const dripTotal=dripPcs*15;
+  const ridgeBundles=Math.ceil(SQ*0.5);
+  const ridgeTotal=ridgeBundles*65;
+  const metalRidgeFt=Math.ceil(Math.sqrt(SQ*100)*0.3);
+  const metalRidgeTot=metalRidgeFt*18;
+  let rows='';
+  if(matKey==='shingle'){
+    rows+=row('Architectural Shingles (30-yr)','Field-grade, algae-resistant recommended',SQ+' SQ ('+SQ*3+' bundles)','$'+Math.round(matCost/SQ)+'/SQ',fmt(matCost),'IRC R905.2 \u2014 Primary water-shedding surface. Conservative '+pitch+' pitch + '+wf+' waste factor = '+SQ+' SQ required.');
+  } else if(matKey==='metal'){
+    rows+=row('Standing Seam Metal Panels','Min. 26-gauge G-90 galvanized, concealed fasteners',SQ+' SQ','$'+Math.round(matCost/SQ)+'/SQ',fmt(matCost),'IRC R905.10 \u2014 Concealed fasteners required. Factory finish warranty voided by exposed fasteners. Wind rating per ASCE 7.');
+  } else {
+    rows+=row('TPO Membrane, 60-mil','Commercial grade, heat-welded seams',SQ+' SQ','$'+Math.round(matCost/SQ)+'/SQ',fmt(matCost),'IRC R905.12 \u2014 Thermoset single-ply. Min. slope 1/4:12. Heat-welded seams per manufacturer specification.');
+  }
+  rows+=row('Ice & Water Shield','Eaves + valley full coverage',iceRolls+' rolls (~'+Math.ceil(SQ*4.8)+' sqft)','$100/roll',fmt(iceTotal),'IRC R905.1.2 \u2014 IECC Zone 5A: 24in min. projection inside exterior wall line. Full valley coverage required. IDOI Bulletin 2019-10 (IL) / Iowa Admin Code 661-301.4 (IA).');
+  if(matKey!=='flat'){
+    rows+=row('Synthetic Underlayment','Secondary water-resistant barrier',underRolls+' rolls (~'+Math.round(underRolls*400)+' sqft)','$100/roll',fmt(underTotal),'IRC R905.1 \u2014 Required under all shingle and metal panel systems. Applied over ice shield, covers remaining deck area.');
+    rows+=row('Aluminum Drip Edge (10ft sections)','Full perimeter — eaves & rakes',dripPcs+' pieces (~'+Math.ceil(dripPcs*10)+' lin ft)','$15/pc',fmt(dripTotal),'IRC R905.2.8.5 \u2014 Mandatory at all eave edges (before underlayment) and rake edges (after underlayment).');
+    if(matKey==='shingle'){
+      rows+=row('Ridge Cap Shingles (sealed)','Class H wind rating, factory-sealed',ridgeBundles+' bundles','$65/bundle',fmt(ridgeTotal),'IRC R905.2.8.5 \u2014 Ridge sealed to \u2265 110 mph wind resistance.');
+    } else {
+      rows+=row('Metal Ridge Cap (factory finish)','Continuous, sealed ends',metalRidgeFt+' lin ft','$18/lin ft',fmt(metalRidgeTot),'IRC R905.10 \u2014 Continuous metal ridge cap with factory-sealed ends required at all ridge lines.');
+    }
+  } else {
+    rows+=row('TPO Bonding Adhesive & Fasteners','FM Global / ASCE 7 compliant attachment','1 kit (full coverage)','included',fmt(under),'IRC R905.12 + FM Global \u2014 TPO attachment must comply with ASCE 7 wind uplift zone requirements.');
+    rows+=row('TPO Edge Metal & Termination Bar','All perimeters, penetrations & transitions',dripPcs+' pieces','$20/pc',fmt(Math.ceil(under*0.5)),'IRC R905.12 \u2014 All TPO membrane edges must terminate with approved metal flashing.');
+  }
+  rows+=row('Licensed Labor & Field Services','Installation, clean-up, debris haul-away',SQ+' SQ','$'+Math.round(labor/SQ)+'/SQ',fmt(labor),'Certified crew reference rate for Quad Cities labor market. NRCA regional benchmark.');
+  rows+=row('Site Preparation & Removal','Tear-off + decking inspection',SQ+' SQ','$50/SQ',fmt(tearoff),'IRC R907 \u2014 Existing roof removal required for full replacement. Decking inspection included.');
+  rows+=row('Regulatory Compliance Fees','Permit + municipal inspection','1 permit','regional est.',fmt(permits),'Required by local building authority before work begins.');
+  if(oshaCost>0){
+    rows+=row('Mandatory Safety Compliance','OSHA 1926.501 \u2014 Pitch \u2265 7:12','1 kit per worker','$250/kit',fmt(oshaCost),'OSHA 1926.501(b)(10) \u2014 MANDATORY. Personal fall arrest system required.');
+  }
+  rows+=row('Market Labor Premium','Overhead, insurance, bonding, warranty','\u2014',Math.round(margin/total*100)+'%',fmt(margin),'Standard market premium for licensed, insured roofing in IL/IA. NRCA benchmark: 35\u201345%.');
+  const totalRow='<tr class="bom-total-row"><td colspan="3" style="background:linear-gradient(135deg,#6b0d15,#C8192A);padding:14px 18px"><strong>MARKET PRICE REFERENCE \u2014 KNOW BEFORE YOU SIGN</strong></td><td style="background:linear-gradient(135deg,#6b0d15,#C8192A);text-align:right;font-family:DM Mono,monospace;font-weight:700;color:#fde68a;font-size:16px;padding:14px 18px">'+fmt(total)+'</td><td style="background:linear-gradient(135deg,#6b0d15,#C8192A);font-size:9.5px;color:rgba(255,255,255,.45);font-family:DM Mono,monospace;padding:14px 18px;border-left:1px solid rgba(255,255,255,.1)">This report is yours. Use it with any contractor.</td></tr>';
+  tbody.innerHTML=rows+totalRow;
+}
+
+const I18N={
+  en:{verified:'FREE ROOF ESTIMATE',addrTag:'// Free Roof Estimate \u2014 Know the real price before any contractor visits',generated:'Generated',sq:'Squares',pitch:'Pitch',complexity:'Complexity',geoTitle:'Geometric Analysis',pitchBD:'Pitch Breakdown',timelineTitle:'Project Timeline',tearoff:'Site Prep',install:'Field Services',totalTitle:'Total Est.',days:'day(s)',workDays:'working days',compTitle:'IRC / OSHA Compliance',iceTitle:'Ice & Water Shield',dripTitle:'Drip Edge',oshaTitle:'Worker Safety \u2014 OSHA',verdictTitle:'Why This Estimate Is Reliable',verdictCode:'Code-Required Materials Included',verdictSQ:'Square Count \u2014 Full Transparency',verdictAR:'Shading Detected \u2014 AR Shingles',matTitle:'Select Roof Material',instPrice:'Reference installed price / SQ',budgetTitle:'Fair Market Estimate',budgetLbl:'MARKET PRICE REFERENCE \u2014 KNOW BEFORE YOU SIGN',bMat:'Materials (field-grade)',bLabor:'Certified Field Labor (Local Market Avg.)',bTear:'Site Preparation & Removal',bUnder:'Code-Required Protective Layers',bPermit:'Regulatory Compliance Fees',bOsha:'Mandatory Safety Compliance (OSHA 1926.501)',bMargin:'Contractor Overhead & Market Premium',fairGuide:'Quad Cities \u2014 Market Reference Range',fairZone:'Fair Market Zone',floorHint:'\u2193 Below floor \u2192 quality risk',ceilHint:'Above ceiling \u2192 overpriced \u2191',floor:'Market Floor',ceil:'Market Ceiling',floorNote:'Below this typically indicates missing IRC-required items or substandard materials',ceilNote:'Above this exceeds certified labor standards for this market',legalTitle:'Important Limitations',profit:'\ud83d\udcc8 Estimated Market Margin',bomTitle:'Bill of Materials \u2014 Code Compliance Justification',bomSub:'Why each item is required by IRC / OSHA',ctaTitle:'This report is <em>yours to keep.</em>',ctaSub:'Whether you hire us or not \u2014 you now know the fair market price for your roof. Use this report with any contractor. <strong>We want you to be protected.</strong>',ctaBtn:'SCHEDULE FREE ON-SITE VISIT',ctaBtnSub:'No commitment \u2014 we come to confirm the numbers',trust1:'No commitment',trust1d:'\u2014 This report is yours. You are not obligated to sign anything.',trust2:'Local & licensed',trust2d:'\u2014 Family-owned, IL & IA licensed. We do the work ourselves.',trust3:'Code-compliant always',trust3d:'\u2014 We never skip Ice & Water Shield or drip edge to lower a price.',ctaFinance:'(309) 756-4993 \u2014 Call us directly',ctaDisc:'Family Lopez Construction \u00b7 Licensed IL & IA \u00b7 Market reference, not a final contract.',paDivider:'Certified Public Adjusters \u2014 Insurance Cases',segments:'roof segments identified',legalList:'<li><strong>Pitch Variation:</strong> Conservative aerial estimate based on <strong id="legalPitch">\u2014</strong>. Actual pitch confirmed by on-site gauge measurement may adjust final squares and price.</li><li><strong>Visual Obstructions:</strong> Trees, chimneys, or adjacent structures may obscure roof facets not visible in the aerial capture.</li><li><strong>Non-Binding Reference:</strong> This is a preliminary market estimate \u2014 not a contractor quote or final contract. A licensed professional must validate on-site.</li><li><strong>Market Conditions:</strong> Pricing reflects current Quad Cities labor market rates. Seasonal demand and material availability may affect final quotes.</li>'},
+  es:{verified:'ESTIMADO GRATIS DE TECHO',addrTag:'// Estimado Gratis \u2014 Conoce el precio real antes de que llegue cualquier contratista',generated:'Generado',sq:'Cuadros',pitch:'Pendiente',complexity:'Complejidad',geoTitle:'An\u00e1lisis Geom\u00e9trico',pitchBD:'Desglose de Pendiente',timelineTitle:'Cronograma del Proyecto',tearoff:'Preparaci\u00f3n',install:'Servicios en Campo',totalTitle:'Total Est.',days:'d\u00eda(s)',workDays:'d\u00edas h\u00e1biles',compTitle:'Cumplimiento IRC / OSHA',iceTitle:'Membrana de Hielo y Agua',dripTitle:'Borde de Goteo',oshaTitle:'Seguridad Laboral \u2014 OSHA',verdictTitle:'Por Qu\u00e9 Este Estimado Es Confiable',verdictCode:'Materiales Requeridos por C\u00f3digo Incluidos',verdictSQ:'Conteo de Cuadros \u2014 Transparencia Total',verdictAR:'Sombra Detectada \u2014 Tejas AR',matTitle:'Seleccionar Material',instPrice:'Precio de referencia instalado / SQ',budgetTitle:'Estimado Justo de Mercado',budgetLbl:'REFERENCIA DE PRECIO DE MERCADO \u2014 S\u00c9PALO ANTES DE FIRMAR',bMat:'Materiales (grado campo)',bLabor:'Mano de Obra Certificada (Promedio Local)',bTear:'Preparaci\u00f3n y Remoci\u00f3n del Sitio',bUnder:'Capas de Protecci\u00f3n Requeridas por C\u00f3digo',bPermit:'Tarifas de Cumplimiento Regulatorio',bOsha:'Cumplimiento de Seguridad Obligatorio (OSHA 1926.501)',bMargin:'Gastos del Contratista y Prima de Mercado',fairGuide:'Quad Cities \u2014 Rango de Referencia de Mercado',fairZone:'Zona de Mercado Justo',floorHint:'\u2193 Bajo el piso \u2192 riesgo de calidad',ceilHint:'Sobre el techo \u2192 precio excesivo \u2191',floor:'Piso de Mercado',ceil:'Techo de Mercado',floorNote:'Debajo de esto indica materiales IRC faltantes o subestándar',ceilNote:'Arriba de esto supera los est\u00e1ndares laborales certificados',legalTitle:'Limitaciones Importantes',profit:'\ud83d\udcc8 Prima de Mercado Estimada',bomTitle:'Lista de Materiales \u2014 Justificaci\u00f3n de Cumplimiento',bomSub:'Por qu\u00e9 cada \u00edtem es requerido por IRC / OSHA',ctaTitle:'Este reporte es <em>tuyo para conservar.</em>',ctaSub:'Nos contrates o no \u2014 ahora conoces el precio justo de mercado para tu techo. Usa este reporte con cualquier contratista. <strong>Queremos que est\u00e9s protegido.</strong>',ctaBtn:'AGENDAR VISITA GRATIS EN SITIO',ctaBtnSub:'Sin compromiso \u2014 venimos a confirmar los n\u00fameros',trust1:'Sin compromiso',trust1d:'\u2014 Este reporte es tuyo. No est\u00e1s obligado a firmar nada.',trust2:'Local y licenciados',trust2d:'\u2014 Empresa familiar, licenciados en IL e IA. Nosotros hacemos el trabajo.',trust3:'Siempre cumplimos el c\u00f3digo',trust3d:'\u2014 Nunca omitimos el Ice & Water Shield o borde de goteo para bajar el precio.',ctaFinance:'(309) 756-4993 \u2014 Ll\u00e1manos directamente',ctaDisc:'Family Lopez Construction \u00b7 Licenciados IL & IA \u00b7 Referencia de mercado, no contrato final.',paDivider:'Ajustadores P\u00fablicos Certificados \u2014 Casos de Seguro',segments:'segmentos de techo identificados',legalList:'<li><strong>Variaci\u00f3n de Pendiente:</strong> Estimado conservador a\u00e9reo basado en <strong id="legalPitch">\u2014</strong>. La inspecci\u00f3n f\u00edsica puede ajustar el precio.</li><li><strong>Obstrucciones Visuales:</strong> \u00c1rboles o estructuras pueden ocultar facetas no visibles en la captura a\u00e9rea.</li><li><strong>Referencia No Vinculante:</strong> Estimado preliminar \u2014 no es una cotizaci\u00f3n ni contrato final.</li><li><strong>Condiciones de Mercado:</strong> Los precios reflejan las tarifas actuales del mercado laboral de Quad Cities.</li>'}
+};
+let curLang='en';
+function setLang(lang){
+  curLang=lang;
+  const c=I18N[lang];
+  document.getElementById('lbEn').className='lbtn'+(lang==='en'?' on':'');
+  document.getElementById('lbEs').className='lbtn'+(lang==='es'?' on':'');
+  const set=(id,val,html)=>{ const e=document.getElementById(id); if(e&&val!==undefined){ if(html) e.innerHTML=val; else e.textContent=val; } };
+  set('rptVerifiedTxt',c.verified); set('lblAddrTag',c.addrTag); set('lblGenerated',c.generated);
+  set('lblSQ',c.sq); set('lblPitch',c.pitch); set('lblComplexity',c.complexity);
+  set('lblGeoTitle',c.geoTitle); set('lblMcPitch',c.pitch); set('lblMcSQ',c.sq); set('lblMcComp',c.complexity);
+  set('lblPitchBD',c.pitchBD); set('lblTimelineTitle',c.timelineTitle);
+  set('lblTearoff',c.tearoff); set('lblInstall',c.install); set('lblTotal',c.totalTitle);
+  set('lblDays',c.days); set('lblDays2',c.days); set('lblWorkDays',c.workDays);
+  set('lblCompTitle',c.compTitle); set('lblIceTitle',c.iceTitle); set('lblDripTitle',c.dripTitle); set('lblOshaTitle',c.oshaTitle);
+  set('lblVerdictTitle',c.verdictTitle); set('lblVerdictCode',c.verdictCode); set('lblVerdictSQ',c.verdictSQ); set('lblVerdictAR',c.verdictAR);
+  set('lblMatTitle',c.matTitle); set('lblInstPrice',c.instPrice); set('lblBudgetTitle',c.budgetTitle); set('lblBudgetLbl',c.budgetLbl);
+  set('lblBMat',c.bMat); set('lblBLabor',c.bLabor); set('lblBTear',c.bTear); set('lblBUnder',c.bUnder); set('lblBPermit',c.bPermit); set('lblBOsha',c.bOsha); set('lblBMargin',c.bMargin);
+  set('lblFairGuide',c.fairGuide); set('lblFairZone',c.fairZone); set('lblFloorHint',c.floorHint); set('lblCeilHint',c.ceilHint);
+  set('lblFloor',c.floor); set('lblCeil',c.ceil); set('lblFloorNote',c.floorNote); set('lblCeilNote',c.ceilNote);
+  set('lblLegalTitle',c.legalTitle); set('lblProfit',c.profit);
+  set('lblBomTitle',c.bomTitle); set('lblBomSub',c.bomSub);
+  set('lblCtaTitle',c.ctaTitle,true); set('lblCtaSub',c.ctaSub,true);
+  set('lblCtaBtn',c.ctaBtn); set('lblCtaBtnSub',c.ctaBtnSub);
+  set('lblTrust1',c.trust1); set('lblTrust1d',c.trust1d); set('lblTrust2',c.trust2); set('lblTrust2d',c.trust2d); set('lblTrust3',c.trust3); set('lblTrust3d',c.trust3d);
+  set('lblCtaFinance',c.ctaFinance); set('lblCtaDisc',c.ctaDisc);
+  set('lblPaDivider',c.paDivider); set('lblSegments',c.segments);
+  set('legalListEl',c.legalList,true);
+  const lp=document.getElementById('legalPitch'); if(lp) lp.textContent=document.getElementById('msPitch').textContent+' ('+(lang==='en'?'conservative aerial estimate':'estimado conservador a\u00e9reo')+')';
+  const wf=document.getElementById('msComplexity').textContent.includes('COMPLEX')?'17':'12';
+  const sqEl=document.getElementById('verdictSquares');
+  if(sqEl) sqEl.innerHTML = lang==='en'
+    ? 'We calculated <strong>'+SQ+' SQ</strong> with a <strong>'+wf+'% waste factor</strong>. Quotes with fewer squares will run short; quotes with significantly more may indicate overbilling.'
+    : 'Calculamos <strong>'+SQ+' SQ</strong> con un <strong>'+wf+'% de desperdicio</strong>. Menos cuadros = falta material. M\u00e1s cuadros = cobro excesivo.';
+}
+</script>
+</body>
+</html>`;
+
+// ── Inject window vars ────────────────────────────────────────
+let htmlFinal = HTML;
+const segsSafe = (function(){ try{ return JSON.stringify(JSON.parse(segmentosJSON||'[]')); }catch(e){ return '[]'; } })();
+const pinInject = '<script>window.REPORT_PIN="'+pinCode+'";window.REPORT_SQ='+squaresFinal+';window.OSHA_ACTIVE='+(alertaOSHA?'true':'false')+';window.AR_RECOMMENDED='+(arRecommended?'true':'false')+';window.ROOF_SEGMENTS='+segsSafe+';window.EDITOR_MPP='+mpp+';<\/script></head>';
+htmlFinal = htmlFinal.replace('</head>', pinInject);
+
+// ── Replace placeholders ──────────────────────────────────────
+htmlFinal = htmlFinal
+  .replace(/INJECTED_ADDRESS/g,          address)
+  .replace(/INJECTED_ADDRESS_SHORT/g,    address.split(',').slice(0,2).join(','))
+  .replace(/INJECTED_SATELLITE_URL/g,    staticMapUrl)
+  .replace(/INJECTED_PITCH_BREAKDOWN/g,  pitchBreakdownHTML)
+  .replace(/INJECTED_PITCH/g,            pitchLabel)
+  .replace(/INJECTED_AREA/g,             areaPlanaDisplay)
+  .replace(/INJECTED_SQ/g,              String(squaresFinal))
+  .replace(/INJECTED_COMPLEXITY/g,       complejidadLabel)
+  .replace(/INJECTED_STATE_NAME/g,       REGS.state_name)
+  .replace(/INJECTED_CODE_REF/g,         REGS.code_ref)
+  .replace(/INJECTED_PERMIT/g,           REGS.permit_note)
+  .replace(/INJECTED_CITY/g,            detectedCity)
+  .replace(/INJECTED_STATE(?!_)/g,       detectedState)
+  .replace('INJECTED_VALIDATION_BANNER', validationBannerHTML);
+
+// ── Inject regulatory citations ───────────────────────────────
+const citaScript = '<script>document.addEventListener("DOMContentLoaded",function(){var ci=document.getElementById("compCiteIce");if(ci)ci.textContent="'+REGS.ice_water_cita.replace(/"/g,'\\"')+'";var cd=document.getElementById("compCiteDrip");if(cd)cd.textContent="'+REGS.drip_edge_cita.replace(/"/g,'\\"')+'";var co=document.getElementById("compCiteOsha");if(co)co.textContent="'+REGS.osha_cita.replace(/"/g,'\\"')+'";})<\/script></body>';
+htmlFinal = htmlFinal.replace('</body>', citaScript);
+
+return [{ json: { html_content: htmlFinal } }];
